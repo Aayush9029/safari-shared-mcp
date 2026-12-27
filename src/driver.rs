@@ -26,6 +26,8 @@ use crate::{
 };
 
 pub const LOST: &str = "Safari restarted, so tabs and sign-ins are gone. Open the page again.";
+/// Starts each error that ends when other agents finish.
+pub const TAKEN: &str = "Safari is in use";
 const UNANSWERED: &str =
     "Safari did not answer. The call may have run; check the page before you repeat it.";
 const EXITED: &str = "The Safari driver stopped during the call. The call may have run, and tabs and sign-ins are gone.";
@@ -354,7 +356,7 @@ impl Driver {
             && !self.members.iter().any(|member| member.ptr_eq(client))
         {
             return Err(format!(
-                "Another agent has the profile `{name}` open, and Safari allows one session. This call did not run. Try again in a few minutes; the profile closes by itself when it is not used."
+                "{TAKEN}: another agent has the profile `{name}` open. This call did not run. Try again in a few minutes; the profile closes by itself when it is not used."
             ));
         }
         self.used = Instant::now();
@@ -379,7 +381,9 @@ impl Driver {
                         .any(|user| user.strong_count() > 0 && !user.ptr_eq(client))
             });
             if busy {
-                return Err("Other agents have tabs open, and a profile needs a session of its own. Try again when they are done.".into());
+                return Err(format!(
+                    "{TAKEN}: other agents have tabs open, and a profile needs a session of its own. This call did not run. Try again in a few minutes."
+                ));
             }
         }
         // Without file access the sign-ins of the profile could be neither loaded nor saved.

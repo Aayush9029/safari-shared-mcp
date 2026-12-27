@@ -17,7 +17,7 @@ use std::{
         atomic::{AtomicBool, AtomicI32, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::Deserialize;
@@ -25,7 +25,7 @@ use serde_json::{json, value::RawValue};
 
 use crate::{
     Config,
-    driver::{Driver, LOST, Reply, STOPPING, TabInfo},
+    driver::{Driver, LOST, Reply, STOPPING, TAKEN, TabInfo},
     profiles::Helpers,
     wire::{self, Lines},
 };
@@ -45,6 +45,7 @@ const PROFILE_ACTIONS: [(&str, &str); 5] = [
 ];
 /// How often a page that is still empty after its navigation is read again.
 const EMPTY_RETRIES: u32 = 8;
+const BUSY_PAUSE: Duration = Duration::from_millis(250);
 const EMPTY_PAUSE: Duration = Duration::from_millis(300);
 pub(crate) const STATUS: &str = "safari-shared/status";
 const INSTRUCTIONS: &str = "One Safari session that all agents on this Mac share, with its sign-ins. Your first page call opens your own tab. \
@@ -66,6 +67,7 @@ extern "C" fn on_signal(_: libc::c_int) {
 }
 
 struct Service {
+    busy_wait: Duration,
     driver: Mutex<Driver>,
     /// Outside the driver's lock, because the driver waits for helpers.
     helpers: Arc<Helpers>,
@@ -133,6 +135,7 @@ pub fn serve(config: Config) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
 
     let service = Arc::new(Service {
+        busy_wait: config.busy_wait,
         helpers: Arc::clone(&driver.helpers),
         driver: Mutex::new(driver),
         tools: OnceLock::new(),
@@ -487,8 +490,20 @@ impl<'a> Client<'a> {
             Ok(driver) => driver,
             Err(answer) => return answer,
         };
+        let deadline = Instant::now() + self.service.busy_wait;
+        // An agent that has to try again needs more calls than one that waits here.
+        let taken = |error: &String| error.starts_with(TAKEN) && Instant::now() < deadline;
         if call.name == "profiles" || PROFILE_ACTIONS.iter().any(|(_, name)| *name == call.name) {
-            let result = self.profile_tool(&mut driver, &call.name, arguments);
+            let mut result = self.profile_tool(&mut driver, &call.name, arguments);
+            while result.as_ref().is_err_and(taken) {
+                drop(driver);
+                thread::sleep(BUSY_PAUSE);
+                driver = match self.driver(id) {
+                    Ok(driver) => driver,
+                    Err(answer) => return answer,
+                };
+                result = self.profile_tool(&mut driver, &call.name, arguments);
+            }
             if let Some(tab) = &self.tab {
                 driver.touch(tab, &self.token());
             }
@@ -501,7 +516,16 @@ impl<'a> Client<'a> {
                 Err(error) => Answer::tool_error(&error),
             };
         }
-        let result = self.run_tool(&mut driver, &call.name, arguments);
+        let mut result = self.run_tool(&mut driver, &call.name, arguments);
+        while result.as_ref().is_err_and(taken) {
+            drop(driver);
+            thread::sleep(BUSY_PAUSE);
+            driver = match self.driver(id) {
+                Ok(driver) => driver,
+                Err(answer) => return answer,
+            };
+            result = self.run_tool(&mut driver, &call.name, arguments);
+        }
         if let Some(tab) = &self.tab {
             driver.touch(tab, &self.token());
         }
@@ -575,6 +599,14 @@ impl<'a> Client<'a> {
             return self.create_tab(driver, arguments);
         }
         let mut arguments = Cow::Borrowed(arguments);
+        let mut target = target;
+        if name == "close_tab" && target.handle.is_none() {
+            let Some(tab) = self.tab.clone() else {
+                return Err("You have no open tab.".into());
+            };
+            arguments = json!({ "handle": tab }).to_string().into();
+            target.handle = Some(tab.into());
+        }
         if name == "navigate_to_url"
             && let Some(wanted) = target
                 .tab_uuid
@@ -677,7 +709,11 @@ fn greeting(params: &str) -> String {
 
 /// Corrects statements in Safari's descriptions that make calls fail, and adds the profile tool.
 fn tool_list(list: &str) -> String {
-    const CORRECTIONS: [(&str, &str); 5] = [
+    const CORRECTIONS: [(&str, &str); 6] = [
+        (
+            "Close a browser tab by its handle.",
+            "Close a browser tab. Without a handle, this closes your own tab.",
+        ),
         // Safari 27 does not define `$uid` in scripts.
         (
             " Use `$uid(N)` to reference DOM elements by their UID from get_page_content output (e.g. `return $uid(42).href`).",
@@ -702,9 +738,12 @@ fn tool_list(list: &str) -> String {
         return list;
     };
     if let Some(tools) = result["tools"].as_array_mut() {
+        for tool in tools.iter_mut().filter(|tool| tool["name"] == "close_tab") {
+            tool["inputSchema"]["required"] = json!([]);
+        }
         tools.push(json!({
             "name": "profiles",
-            "description": "Named sessions that keep their sign-ins for a later day, such as for a daily check. Not for work that ends today. Call `list` first. `create` (name, reason) and `open` (name) end the current session and return a new tab. They fail while other agents have tabs open, and then keep other agents out until you `close`, which saves the profile. `delete` removes one for good.",
+            "description": "Named sessions that keep their sign-ins for a later day, such as for a daily check. Not for work that ends today. Call `list` first. `create` (name, reason) and `open` (name) end the current session and return a new tab. They need other agents to have no tabs open, and keep them out until you `close`, which saves the profile. `delete` removes one for good.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

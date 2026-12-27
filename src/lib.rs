@@ -42,6 +42,8 @@ pub struct Config {
     /// A named profile closes after this time without calls, because it keeps other clients out.
     pub profile_end: Duration,
     pub sweep_every: Duration,
+    /// How long a call waits for other agents to finish. Clients give up on a call after about a minute.
+    pub busy_wait: Duration,
 }
 
 impl Config {
@@ -69,6 +71,7 @@ impl Config {
             forgotten_end: Duration::from_secs(6 * 3600),
             profile_end: Duration::from_secs(10 * 60),
             sweep_every: Duration::from_secs(30),
+            busy_wait: Duration::from_secs(45),
         })
     }
 

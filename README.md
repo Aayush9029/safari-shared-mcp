@@ -56,7 +56,8 @@ Most work needs no profile. A task that needs the same sign-in on a later day, s
 | `{"action": "close"}` | Save it and end its session. |
 | `{"action": "delete", "name": "…"}` | Delete it with its sign-ins. |
 
-- Opening a profile ends the current session. It fails while other clients have tabs open. While a profile is open, other clients cannot use Safari. It closes after ten minutes without calls.
+- Opening a profile ends the current session. It waits up to 45 seconds for other clients to close their tabs. While a profile is open, calls of other clients wait in the same way and then fail. The profile closes after ten minutes without calls.
+- macOS delays a new Safari session when the previous one started less than ten seconds ago.
 - Safari does not store session cookies on disk, so a site that uses only those asks for the sign-in again.
 - Profiles are in `~/Library/Application Support/safari-shared/profiles`, readable only by you. They hold live sign-ins, and backups include them.
 - macOS keeps background services out of Safari's data. The stdio clients therefore do this file work with the access of the app that runs them. Allow that app under **Full Disk Access** in System Settings. Without it, `status` counts the sessions that wait for cleanup, and profiles stay closed.

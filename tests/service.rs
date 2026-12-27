@@ -44,6 +44,7 @@ const TESTS: &[(&str, fn())] = tests![
     a_profile_keeps_its_data_across_sessions_and_services,
     a_crashed_service_saves_the_profile_and_cleans_up_later,
     a_profile_keeps_other_clients_out,
+    calls_wait_until_safari_is_free,
     data_waits_for_a_client_with_file_access,
     data_goes_after_the_last_client_has_left,
 ];
@@ -943,7 +944,7 @@ fn a_profile_keeps_other_clients_out() {
     let tab = other.evaluate("tab").unwrap();
     let create = json!({"name": "daily", "reason": "daily check of a page"});
     let refused = daily.call("create_profile", create.clone()).unwrap_err();
-    assert!(refused.contains("Other agents have tabs open"));
+    assert!(refused.contains("other agents have tabs open"));
     assert_eq!(daily.call("list_profiles", json!({})).unwrap(), "[]");
     other.call("close_tab", json!({"handle": tab})).unwrap();
     daily.call("create_profile", create).unwrap();
@@ -952,7 +953,7 @@ fn a_profile_keeps_other_clients_out() {
         other
             .evaluate("probe")
             .unwrap_err()
-            .contains("Another agent has the profile")
+            .contains("another agent has the profile")
     );
     assert!(other.call("close_profile", json!({})).is_err());
     assert_eq!(room.service.count("evaluate_javascript probe"), 0);
@@ -1066,4 +1067,21 @@ fn a_safari_that_does_not_answer_is_replaced() {
     );
     assert!(client.evaluate("tab").is_ok());
     assert_eq!(service.count("start"), 2);
+}
+
+fn calls_wait_until_safari_is_free() {
+    let room = Room::open("queue", &["--wait-ms", "8000"]);
+    let (mut daily, mut other) = (room.service.client(), room.service.client());
+    other.evaluate("tab").unwrap();
+    let create = json!({"action": "create", "name": "daily", "reason": "daily check of a page"});
+    daily.start(7, "profiles", create);
+    thread::sleep(Duration::from_millis(400));
+    other.call("close_tab", json!({})).unwrap();
+    assert!(daily.read()["result"]["isError"] != true);
+    other.start(7, "evaluate_javascript", json!({"expression": "after"}));
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(room.service.count("evaluate_javascript after"), 0);
+    daily.call("profiles", json!({"action": "close"})).unwrap();
+    assert!(other.read()["result"]["isError"] != true);
+    assert_eq!(room.service.count("evaluate_javascript after"), 1);
 }

@@ -196,6 +196,7 @@ fn config(folder: &str, options: &[&str]) -> Config {
         read_timeout: milliseconds("--read-ms", 10_000),
         stale_tab: milliseconds("--stale-ms", 3_600_000),
         sweep_every: milliseconds("--sweep-ms", 300_000),
+        busy_wait: milliseconds("--wait-ms", 0),
     }
 }
 
