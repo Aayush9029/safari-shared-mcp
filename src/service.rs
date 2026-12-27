@@ -13,8 +13,8 @@ use std::{
     },
     process::Command,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError as Contended, Weak,
-        atomic::{AtomicI32, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
+        atomic::{AtomicBool, AtomicI32, Ordering},
     },
     thread,
     time::Duration,
@@ -25,12 +25,13 @@ use serde_json::{json, value::RawValue};
 
 use crate::{
     Config,
-    driver::{Driver, LOST, Reply, TabInfo},
+    driver::{Driver, LOST, Reply, STOPPING, TabInfo},
     wire::{self, Lines},
 };
 
 const TAB_FREE: [&str; 4] = ["list_tabs", "create_tab", "switch_tab", "close_tab"];
 const VERSIONS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+const CANCELED: &str = "notifications/cancelled";
 const CLOSED: &str = "Your tab was closed. Call list_tabs, then switch_tab or create_tab.";
 pub(crate) const STATUS: &str = "safari-shared/status";
 const INSTRUCTIONS: &str = "One Safari session that all agents on this Mac share. A sign-in by one agent works for the others. \
@@ -39,9 +40,16 @@ Close your tabs when you finish. Do not sign out, and do not close a tab that yo
 Never start safaridriver yourself: Safari allows one automation session, so a second driver blocks every agent. \
 Two agents must not work in the same tab at the same time.";
 
+static STOP: AtomicBool = AtomicBool::new(false);
 static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
 
+/// Whether a signal asked the service to stop. No new driver work may start then.
+pub(crate) fn stopping() -> bool {
+    STOP.load(Ordering::SeqCst)
+}
+
 extern "C" fn on_signal(_: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
     // SAFETY: write is async-signal-safe, and the descriptor stays open for the process lifetime.
     unsafe { libc::write(SIGNAL_PIPE.load(Ordering::Relaxed), b"x".as_ptr().cast(), 1) };
 }
@@ -150,13 +158,15 @@ pub fn serve(config: Config) -> Result<(), String> {
         }
     }
 
+    // New clients must not queue behind the shutdown. The lock file still keeps a new service away.
+    if fs::metadata(&path).map(|file| file.ino()).ok() == inode {
+        let _ = fs::remove_file(&path);
+    }
+    drop(listener);
     // Every wait in the driver ends now, so the lock is soon free. Clients never get it back.
     let mut driver = service.lock();
     driver.stop();
     std::mem::forget(driver);
-    if fs::metadata(&path).map(|file| file.ino()).ok() == inode {
-        let _ = fs::remove_file(&path);
-    }
     Ok(())
 }
 
@@ -190,8 +200,10 @@ enum Answer<'a> {
     Driver(Reply),
     Result(Cow<'a, str>),
     Error(i32, String),
-    /// The client left or canceled the call while it waited.
-    Dropped,
+    /// The client canceled the call before it ran.
+    Canceled,
+    /// The client left, so its remaining calls must not run either.
+    Departed,
 }
 
 impl Answer<'_> {
@@ -236,6 +248,7 @@ impl<'a> Client<'a> {
                 if self.answer(&line).is_err() {
                     return;
                 }
+                wire::recycle(&mut line);
             }
             if !matches!(self.lines.fill(self.stream.as_fd()), Ok(count) if count > 0) {
                 return;
@@ -288,57 +301,54 @@ impl<'a> Client<'a> {
                 error = json!({"code": code, "message": message}).to_string();
                 ("error", error.as_str())
             }
-            Answer::Dropped => return Ok(()),
+            Answer::Canceled => return Ok(()),
+            Answer::Departed => return Err(io::ErrorKind::BrokenPipe.into()),
         };
         let head = format!(r#"{{"jsonrpc":"2.0","id":{id},"{key}":"#);
         wire::write_parts(&self.stream, [head.as_bytes(), body.as_bytes(), b"}\n"])
     }
 
-    /// Takes the driver. After a wait, checks that the client still wants the call to run.
-    fn driver(&mut self, id: &str) -> Option<MutexGuard<'a, Driver>> {
-        let service = self.service;
-        match service.driver.try_lock() {
-            Ok(driver) => Some(driver),
-            Err(Contended::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-            Err(Contended::WouldBlock) => {
-                let driver = service.lock();
-                (!self.abandoned(id)).then_some(driver)
-            }
+    /// Takes the driver, unless the call must not run anymore. The check also covers calls that waited
+    /// behind an earlier call of the same client.
+    fn driver(&mut self, id: &str) -> Result<MutexGuard<'a, Driver>, Answer<'a>> {
+        let driver = self.service.lock();
+        if stopping() {
+            return Err(Answer::Error(-32603, STOPPING.into()));
         }
+        while matches!(self.lines.fill_waiting(self.stream.as_fd()), Ok(count) if count > 0) {}
+        if wire::hung_up(self.stream.as_fd()) {
+            return Err(Answer::Departed);
+        }
+        if self.canceled(id) {
+            return Err(Answer::Canceled);
+        }
+        Ok(driver)
     }
 
-    fn abandoned(&mut self, id: &str) -> bool {
-        while let Ok(count) = self.lines.fill_waiting(self.stream.as_fd()) {
-            if count == 0 {
-                break;
-            }
+    fn canceled(&self, id: &str) -> bool {
+        #[derive(Deserialize)]
+        struct Canceled<'a> {
+            #[serde(borrow, rename = "requestId")]
+            id: &'a RawValue,
         }
-        wire::hung_up(self.stream.as_fd())
-            || self.lines.waiting().any(|line| {
-                #[derive(Deserialize)]
-                struct Canceled<'a> {
-                    #[serde(borrow, rename = "requestId")]
-                    id: &'a RawValue,
-                }
-                memchr::memmem::find(line, b"notifications/cancelled").is_some()
-                    && serde_json::from_slice::<Request>(line).is_ok_and(|note| {
-                        note.method.as_deref() == Some("notifications/cancelled")
-                            && note
-                                .params
-                                .and_then(|params| {
-                                    serde_json::from_str::<Canceled>(params.get()).ok()
-                                })
-                                .is_some_and(|canceled| canceled.id.get() == id)
-                    })
+        self.lines.waiting(CANCELED.as_bytes()).any(|line| {
+            serde_json::from_slice::<Request>(line).is_ok_and(|note| {
+                note.method.as_deref() == Some(CANCELED)
+                    && note
+                        .params
+                        .and_then(|params| serde_json::from_str::<Canceled>(params.get()).ok())
+                        .is_some_and(|canceled| canceled.id.get() == id)
             })
+        })
     }
 
     fn tools(&mut self, id: &str) -> Answer<'a> {
         if let Some(tools) = self.service.tools.get() {
             return Answer::Result(tools.as_str().into());
         }
-        let Some(mut driver) = self.driver(id) else {
-            return Answer::Dropped;
+        let mut driver = match self.driver(id) {
+            Ok(driver) => driver,
+            Err(answer) => return answer,
         };
         // Another client can have filled the cache during the wait.
         if let Some(tools) = self.service.tools.get() {
@@ -355,8 +365,9 @@ impl<'a> Client<'a> {
     }
 
     fn status(&mut self, id: &str) -> Answer<'a> {
-        let Some(mut driver) = self.driver(id) else {
-            return Answer::Dropped;
+        let mut driver = match self.driver(id) {
+            Ok(driver) => driver,
+            Err(answer) => return answer,
         };
         match driver.status() {
             Ok(Some(reply)) => Answer::Driver(reply),
@@ -377,8 +388,9 @@ impl<'a> Client<'a> {
         if !arguments.starts_with('{') {
             return Answer::Error(-32602, "Tool arguments must be an object".into());
         }
-        let Some(mut driver) = self.driver(id) else {
-            return Answer::Dropped;
+        let mut driver = match self.driver(id) {
+            Ok(driver) => driver,
+            Err(answer) => return answer,
         };
         let result = self.run_tool(&mut driver, &call.name, arguments);
         driver.blame(self.tab.as_ref());

@@ -19,8 +19,8 @@ pub struct Config {
     pub driver: Vec<String>,
     /// Suffix of the executable path of the browser that the driver launches.
     pub browser: String,
-    /// launchd job to start when the socket does not answer.
-    pub label: Option<String>,
+    /// Command that starts the service when the socket does not answer.
+    pub starter: Option<Vec<String>>,
     pub call_timeout: Duration,
     /// How long a call may stay unanswered after its timeout before the session is replaced.
     pub stuck_limit: Duration,
@@ -34,7 +34,11 @@ impl Config {
             folder: home()?.join("Library/Application Support/safari-shared"),
             driver: vec!["/usr/bin/safaridriver".into(), "--mcp".into()],
             browser: "/Safari.app/Contents/MacOS/Safari".into(),
-            label: Some(LABEL.into()),
+            starter: Some(vec![
+                "/bin/launchctl".into(),
+                "kickstart".into(),
+                format!("gui/{}/{LABEL}", unsafe { libc::getuid() }),
+            ]),
             call_timeout: Duration::from_secs(150),
             stuck_limit: Duration::from_secs(600),
             stale_tab: Duration::from_secs(3600),

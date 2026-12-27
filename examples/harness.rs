@@ -17,7 +17,7 @@ use std::{
 use safari_shared_mcp::{Config, bridge, service};
 use serde_json::{Value, json};
 
-fn main() {
+pub fn main() {
     let words: Vec<_> = env::args().skip(1).collect();
     let words: Vec<_> = words.iter().map(String::as_str).collect();
     let result = match words.as_slice() {
@@ -27,11 +27,22 @@ fn main() {
         }
         // The command name and arguments imitate an automation browser process.
         ["--automation"] => {
+            unsafe { libc::alarm(120) };
+            if env::args()
+                .next()
+                .is_some_and(|name| name.ends_with("SlowBrowser"))
+            {
+                quit_slowly();
+            }
             thread::sleep(Duration::from_secs(120));
             Ok(())
         }
-        ["serve", folder, options @ ..] => service::serve(config(folder, options)),
-        ["bridge", folder] => bridge::run(&config(folder, &[])),
+        ["serve", folder, options @ ..] => {
+            // Ends a service that a killed test run left behind. Zero means no limit.
+            unsafe { libc::alarm(number(options, "--lifetime", 0) as u32) };
+            service::serve(config(folder, options))
+        }
+        ["bridge", folder, options @ ..] => bridge::run(&config(folder, options)),
         ["bench", options @ ..] => {
             bench(options);
             Ok(())
@@ -42,6 +53,20 @@ fn main() {
         eprintln!("{error}");
         std::process::exit(1);
     }
+}
+
+/// Imitates a browser that needs a second to quit.
+fn quit_slowly() {
+    unsafe {
+        let mut signals = 0;
+        libc::sigemptyset(&mut signals);
+        libc::sigaddset(&mut signals, libc::SIGTERM);
+        libc::sigprocmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut());
+        fs::write(env::current_exe().unwrap().with_extension("ready"), "").unwrap();
+        libc::sigwait(&signals, &mut 0);
+    }
+    thread::sleep(Duration::from_secs(1));
+    std::process::exit(0);
 }
 
 fn option<'a>(options: &[&'a str], name: &str) -> Option<&'a str> {
@@ -64,7 +89,7 @@ fn config(folder: &str, options: &[&str]) -> Config {
         browser: option(options, "--browser")
             .and_then(|path| path.rfind('/').map(|index| path[index..].into()))
             .unwrap_or_else(|| "/no-browser".into()),
-        label: None,
+        starter: option(options, "--start").map(|program| vec![program.into()]),
         call_timeout: milliseconds("--timeout-ms", 10_000),
         stuck_limit: milliseconds("--stuck-ms", 60_000),
         stale_tab: milliseconds("--stale-ms", 3_600_000),
@@ -152,7 +177,9 @@ fn driver(options: &[&str]) {
                 #[allow(clippy::zombie_processes)]
                 let _ = Command::new(program)
                     .arg("--automation")
+                    .stdin(Stdio::null())
                     .stdout(Stdio::null())
+                    .stderr(Stdio::null())
                     .spawn()
                     .unwrap();
             }

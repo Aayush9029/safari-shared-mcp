@@ -84,9 +84,12 @@ impl Lines {
         true
     }
 
-    /// Complete lines that wait behind the current one.
-    pub fn waiting(&self) -> impl Iterator<Item = &[u8]> {
-        self.buffer[self.start..]
+    /// Complete lines that contain `text` and wait behind the current one.
+    pub fn waiting(&self, text: &[u8]) -> impl Iterator<Item = &[u8]> {
+        let waiting = &self.buffer[self.start..];
+        // One search over everything keeps a long pipeline cheap.
+        let found = memchr::memmem::find(waiting, text).is_some();
+        waiting[..if found { waiting.len() } else { 0 }]
             .split_inclusive(|byte| *byte == b'\n')
             .filter(|line| line.ends_with(b"\n"))
     }
@@ -120,6 +123,12 @@ pub fn poll<const N: usize>(
             }
         }
     }
+}
+
+/// Empties a reused buffer and gives back the memory of a large message.
+pub fn recycle(line: &mut Vec<u8>) {
+    line.clear();
+    line.shrink_to(SMALL);
 }
 
 /// Writes all parts with as few system calls as the socket allows and without joining them first.

@@ -21,28 +21,28 @@ The same optimized arm64 harness ran on two Macs. These are medians from a singl
 
 | Workload | Samples | MacBook Pro · M4 Pro | Mac mini · M5 Pro |
 | --- | ---: | ---: | ---: |
-| New service through tool discovery | 20 | 6.31 ms | 14.44 ms |
-| New client through tool discovery, service running | 100 | 1.27 ms | 1.07 ms |
-| Ping | 2,000 | 13.0 µs | 10.5 µs |
-| Page action with tab selection | 2,000 | 30.8 µs | 28.9 µs |
-| 256 KiB response | 300 | 270 µs | 261 µs |
-| 8 MiB response | 30 | 7.05 ms | 6.98 ms |
-| Service memory after large replies | 1 | 4.84 MiB | 4.59 MiB |
+| New service through tool discovery | 20 | 6.30 ms | 6.92 ms |
+| New client through tool discovery, service running | 100 | 1.41 ms | 1.04 ms |
+| Ping | 2,000 | 10.9 µs | 10.3 µs |
+| Page action with tab selection | 2,000 | 28.8 µs | 32.8 µs |
+| 256 KiB response | 300 | 282 µs | 270 µs |
+| 8 MiB response | 30 | 7.77 ms | 6.62 ms |
+| Service memory after large replies | 1 | 4.77 MiB | 4.63 MiB |
 
 Eight clients completed 1,600 page actions per Mac with a 2 ms delay per driver command. Each action sent two commands, one to select its tab and one to perform the operation. The harness detected no calls reaching the wrong tab.
 
 ## Comparison with the previous Python bridge
 
-A separate test used the same Python client and simulated driver with each bridge. Its client starts a subprocess, connects to an already-running service and completes MCP initialization. This includes the test client's own startup overhead and uses a different fixture from the Rust harness. The earlier Python implementation is outside this repository.
+A separate test used the same Python client and simulated driver with each bridge. Its client starts a subprocess, connects to an already-running service and completes MCP initialization. This includes the time the test client spends encoding and decoding messages and uses a different fixture from the Rust harness. The earlier Python implementation is outside this repository.
 
 Five trials alternated which bridge ran first. Each trial measured 13 client starts, seven batches of 200 alternating calls and five batches of ten 256 KiB responses. The table reports the median of the five trial medians. Memory is the summed resident size of the service and two connected bridges after the workloads, excluding the simulated driver and test client. Shared pages can appear in more than one process.
 
 | Workload | M4 Pro · Python | M4 Pro · Rust | M5 Pro · Python | M5 Pro · Rust |
 | --- | ---: | ---: | ---: | ---: |
-| Client initialization | 65.74 ms | 2.29 ms | 57.67 ms | 2.16 ms |
-| Alternating clients | 142 µs | 55 µs | 124 µs | 54 µs |
-| 256 KiB response | 1.32 ms | 0.67 ms | 1.31 ms | 0.64 ms |
-| Aggregate resident memory | 54.0 MiB | 7.0 MiB | 53.6 MiB | 6.6 MiB |
+| Client initialization | 69.32 ms | 2.60 ms | 55.53 ms | 2.23 ms |
+| Alternating clients | 141 µs | 55 µs | 120 µs | 52 µs |
+| 256 KiB response | 1.38 ms | 0.69 ms | 1.29 ms | 0.65 ms |
+| Aggregate resident memory | 55.2 MiB | 7.1 MiB | 53.6 MiB | 6.7 MiB |
 
 ## What made a difference
 
@@ -50,6 +50,8 @@ Five trials alternated which bridge ran first. Each trial measured 13 client sta
 - macOS kept large freed allocations resident after repeated large replies. Disabling the large-block cache in the service process reduced retained memory. The service removes that setting before starting the Safari driver.
 - Combining small writes and skipping readiness checks between reads showed no consistent benefit. The service keeps the readiness checks and selects the client's tab before each page action.
 - A late response can arrive in the same read as a dialog response. The service drains buffered replies before checking the socket. More timeouts preserve the original recovery deadline. A timed-out action is never replayed automatically.
+- A connected client releases its oversized input buffer after each request. Tests cover an action canceled behind an in-flight call and multiple queued actions from a disconnected client.
+- On shutdown the service stops accepting connections before it waits for the browser. A new client retries the launch request while the old service exits.
 
 ## Live checks
 

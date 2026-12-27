@@ -11,7 +11,7 @@ Without a command, this is a stdio MCP server that connects to the service.
 
 Commands:
   serve                Run the service in the foreground
-  status [--tabs]      Print the session state; --tabs adds page titles and addresses
+  status [--tabs]      Print the session state; --tabs lists the tabs and their addresses
   install [--replace]  Install the per-user launchd service
   uninstall            Stop and remove the launchd service
 

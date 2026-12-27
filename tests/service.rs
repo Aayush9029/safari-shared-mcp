@@ -13,9 +13,64 @@ use std::{
 
 use serde_json::{Value, json};
 
+#[path = "../examples/harness.rs"]
+mod synthetic;
+
+macro_rules! tests {
+    ($($name:ident,)*) => { &[$((stringify!($name), $name as fn())),*] };
+}
+
+const TESTS: &[(&str, fn())] = tests![
+    protocol_answers_without_a_browser_and_keeps_client_ids,
+    concurrent_clients_stay_in_their_own_tabs,
+    closed_and_chosen_tabs_never_fall_through_to_another_tab,
+    large_results_arrive_whole,
+    a_lost_session_reports_once_and_never_replays,
+    a_timed_out_call_blocks_other_page_work_until_it_ends,
+    waiting_calls_of_departed_or_canceling_clients_do_not_run,
+    old_tabs_of_departed_clients_close_and_others_stay,
+    only_the_owned_browser_closes_on_shutdown_and_after_a_crash,
+    a_blocked_session_fails_after_one_retry_and_recovers_later,
+    a_second_service_leaves_the_first_alone,
+    the_stdio_client_delivers_answers_after_end_of_input,
+    a_closed_dialog_frees_the_call_that_it_blocked,
+    repeated_timeouts_do_not_postpone_recovery,
+    pipelined_calls_stop_with_a_cancellation_or_a_disconnect,
+    a_connected_client_does_not_keep_a_large_request,
+    queued_calls_do_not_run_during_shutdown,
+    a_client_that_arrives_during_shutdown_gets_the_next_service,
+];
+
+/// Runs the tests whose names contain any given word, or acts as a synthetic process.
+fn main() {
+    let words: Vec<_> = std::env::args().skip(1).collect();
+    let role = words.first().map(String::as_str);
+    if let Some("driver" | "serve" | "bridge" | "--automation") = role {
+        return synthetic::main();
+    }
+    let filters: Vec<_> = words.iter().filter(|word| !word.starts_with('-')).collect();
+    let chosen = |name: &str| filters.is_empty() || filters.iter().any(|word| name.contains(*word));
+    let running: Vec<_> = TESTS
+        .iter()
+        .filter(|(name, _)| chosen(name))
+        .map(|(name, test)| {
+            let thread = thread::Builder::new().name(name.to_string());
+            (name, thread.spawn(test).unwrap())
+        })
+        .collect();
+    let total = running.len();
+    let mut failed = 0;
+    for (name, test) in running {
+        let passed = test.join().is_ok();
+        failed += usize::from(!passed);
+        println!("test {name} ... {}", if passed { "ok" } else { "FAILED" });
+    }
+    println!("\ntest result: {} passed; {failed} failed", total - failed);
+    std::process::exit(i32::from(failed > 0));
+}
+
 fn harness() -> PathBuf {
-    let test = std::env::current_exe().unwrap();
-    test.ancestors().nth(2).unwrap().join("examples/harness")
+    std::env::current_exe().unwrap()
 }
 
 fn wait_for(what: &str, ready: impl Fn() -> bool) {
@@ -49,6 +104,7 @@ impl Service {
             .arg(folder)
             .arg("--log")
             .arg(&log)
+            .args(["--lifetime", "120"])
             .args(options)
             .stderr(Stdio::null())
             .spawn()
@@ -77,8 +133,22 @@ impl Service {
         self.log().lines().filter(|logged| *logged == line).count()
     }
 
+    fn resident(&self) -> u64 {
+        let pid = self.child.id().to_string();
+        let output = Command::new("/bin/ps")
+            .args(["-o", "rss=", "-p", &pid])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
     fn signal(&mut self, number: i32) {
-        unsafe { libc::kill(self.child.id() as i32, number) };
+        if matches!(self.child.try_wait(), Ok(None)) {
+            unsafe { libc::kill(self.child.id() as i32, number) };
+        }
         self.child.wait().unwrap();
     }
 }
@@ -131,7 +201,6 @@ impl Client {
     }
 }
 
-#[test]
 fn protocol_answers_without_a_browser_and_keeps_client_ids() {
     let service = Service::start(&[]);
     let mode = |name: &str| {
@@ -171,7 +240,6 @@ fn protocol_answers_without_a_browser_and_keeps_client_ids() {
     );
 }
 
-#[test]
 fn concurrent_clients_stay_in_their_own_tabs() {
     let service = Service::start(&[]);
     let tabs: Vec<_> = thread::scope(|scope| {
@@ -199,7 +267,6 @@ fn concurrent_clients_stay_in_their_own_tabs() {
     assert_eq!(service.count("start"), 1, "one driver serves everyone");
 }
 
-#[test]
 fn closed_and_chosen_tabs_never_fall_through_to_another_tab() {
     let service = Service::start(&[]);
     let (mut first, mut second) = (service.client(), service.client());
@@ -231,7 +298,6 @@ fn closed_and_chosen_tabs_never_fall_through_to_another_tab() {
     assert!(created.contains(&first.evaluate("tab").unwrap()));
 }
 
-#[test]
 fn large_results_arrive_whole() {
     let service = Service::start(&[]);
     let mut client = service.client();
@@ -246,19 +312,10 @@ fn large_results_arrive_whole() {
     for _ in 0..8 {
         client.evaluate("bytes:8000000").unwrap();
     }
-    let pid = service.child.id().to_string();
-    let output = Command::new("/bin/ps")
-        .args(["-o", "rss=", "-p", &pid])
-        .output()
-        .unwrap();
-    let resident: u64 = String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse()
-        .unwrap();
+    let resident = service.resident();
     assert!(resident < 40_000, "{resident} KiB stay after large results");
 }
 
-#[test]
 fn a_lost_session_reports_once_and_never_replays() {
     let service = Service::start(&[]);
     let (mut first, mut second) = (service.client(), service.client());
@@ -293,7 +350,6 @@ fn a_lost_session_reports_once_and_never_replays() {
     assert_eq!(service.count("start"), 3);
 }
 
-#[test]
 fn a_timed_out_call_blocks_other_page_work_until_it_ends() {
     let service = Service::start(&["--timeout-ms", "300"]);
     let (mut slow, mut other) = (service.client(), service.client());
@@ -315,7 +371,6 @@ fn a_timed_out_call_blocks_other_page_work_until_it_ends() {
     assert_eq!(service.count("start"), 1);
 }
 
-#[test]
 fn waiting_calls_of_departed_or_canceling_clients_do_not_run() {
     let service = Service::start(&[]);
     let (mut busy, mut gone, mut canceling) =
@@ -337,7 +392,6 @@ fn waiting_calls_of_departed_or_canceling_clients_do_not_run() {
     assert_eq!(service.count("evaluate_javascript canceled"), 0);
 }
 
-#[test]
 fn old_tabs_of_departed_clients_close_and_others_stay() {
     let service = Service::start(&["--stale-ms", "200", "--sweep-ms", "50"]);
     let (mut gone, mut here) = (service.client(), service.client());
@@ -357,48 +411,65 @@ fn old_tabs_of_departed_clients_close_and_others_stay() {
 }
 
 /// Copies of the harness that look like automation browsers with the same executable name.
-struct Browser(PathBuf);
+///
+/// The name contains the process ID, so simultaneous test runs never see each other's browsers.
+struct Browser(PathBuf, String);
 
 impl Browser {
-    fn install(folder: &str) -> Self {
+    fn install(folder: &str, name: &'static str) -> Self {
         let root = PathBuf::from(format!("/tmp/ssm-app-{}/{folder}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
-        let browser = Self(root);
+        let browser = Self(root, format!("{}-{name}", std::process::id()));
         fs::copy(harness(), browser.program()).unwrap();
         browser
     }
 
     fn program(&self) -> String {
-        self.0.join("FakeBrowser").to_string_lossy().into_owned()
+        self.0.join(&self.1).to_string_lossy().into_owned()
     }
 
-    fn running(&self) -> usize {
+    fn processes(&self) -> Vec<i32> {
         let output = Command::new("/bin/ps")
-            .args(["-xww", "-o", "command="])
+            .args(["-xww", "-o", "pid=,command="])
             .output()
             .unwrap();
         let expected = format!("{} --automation", self.program());
-        let text = String::from_utf8_lossy(&output.stdout).into_owned();
-        text.lines().filter(|line| *line == expected).count()
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.trim_start().split_once(' '))
+            .filter(|(_, command)| *command == expected)
+            .map(|(pid, _)| pid.parse().unwrap())
+            .collect()
+    }
+
+    fn running(&self) -> usize {
+        self.processes().len()
     }
 }
 
 impl Drop for Browser {
     fn drop(&mut self) {
+        for pid in self.processes() {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
         let _ = fs::remove_dir_all(&self.0);
         let _ = fs::remove_dir(self.0.parent().unwrap());
     }
 }
 
-#[test]
 fn only_the_owned_browser_closes_on_shutdown_and_after_a_crash() {
-    let (own, foreign) = (Browser::install("own"), Browser::install("foreign"));
+    let (own, foreign) = (
+        Browser::install("own", "FakeBrowser"),
+        Browser::install("foreign", "FakeBrowser"),
+    );
 
     let mut service = Service::start(&["--browser", &own.program()]);
     service.client().evaluate("tab").unwrap();
     assert_eq!(own.running(), 1);
     let mut bystander = Command::new(foreign.program())
         .arg("--automation")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .unwrap();
     wait_for("the other browser must run", || foreign.running() == 1);
@@ -431,7 +502,6 @@ fn only_the_owned_browser_closes_on_shutdown_and_after_a_crash() {
     assert!(!service.folder.join("mcp.sock").exists());
 }
 
-#[test]
 fn a_blocked_session_fails_after_one_retry_and_recovers_later() {
     let flag = PathBuf::from(format!("/tmp/ssm-refuse-{}", std::process::id()));
     fs::write(&flag, "").unwrap();
@@ -444,7 +514,6 @@ fn a_blocked_session_fails_after_one_retry_and_recovers_later() {
     assert!(client.evaluate("tab").is_ok());
 }
 
-#[test]
 fn a_second_service_leaves_the_first_alone() {
     let service = Service::start(&[]);
     let mut client = service.client();
@@ -467,7 +536,6 @@ fn a_second_service_leaves_the_first_alone() {
     assert_eq!(client.evaluate("tab").unwrap(), tab);
 }
 
-#[test]
 fn the_stdio_client_delivers_answers_after_end_of_input() {
     let service = Service::start(&[]);
     let mut bridge = Command::new(harness())
@@ -492,7 +560,6 @@ fn the_stdio_client_delivers_answers_after_end_of_input() {
     assert_eq!((&lines[0]["id"], &lines[1]["id"]), (&json!(1), &json!(2)));
 }
 
-#[test]
 fn a_closed_dialog_frees_the_call_that_it_blocked() {
     let service = Service::start(&["--timeout-ms", "300"]);
     let (mut blocked, mut other) = (service.client(), service.client());
@@ -508,7 +575,6 @@ fn a_closed_dialog_frees_the_call_that_it_blocked() {
     assert_eq!(service.count("start"), 1);
 }
 
-#[test]
 fn repeated_timeouts_do_not_postpone_recovery() {
     let service = Service::start(&["--timeout-ms", "150", "--stuck-ms", "500"]);
     let mut client = service.client();
@@ -521,4 +587,152 @@ fn repeated_timeouts_do_not_postpone_recovery() {
     assert!(recovered);
     assert!(client.evaluate("tab").is_ok());
     assert_eq!(service.count("start"), 2);
+}
+
+fn evaluate_line(id: u64, expression: &str) -> String {
+    let params = json!({"name": "evaluate_javascript", "arguments": {"expression": expression}});
+    format!(
+        "{}\n",
+        json!({"id": id, "method": "tools/call", "params": params})
+    )
+}
+
+fn pipelined_calls_stop_with_a_cancellation_or_a_disconnect() {
+    let service = Service::start(&[]);
+    let (mut client, mut gone) = (service.client(), service.client());
+    client.evaluate("tab").unwrap();
+    let cancel = "{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":2}}\n";
+    let pipeline = [
+        evaluate_line(1, "sleep:400"),
+        evaluate_line(2, "canceled"),
+        evaluate_line(3, "kept"),
+        cancel.into(),
+    ];
+    client.write(&pipeline.concat());
+    wait_for("the slow call must start", || {
+        service.count("evaluate_javascript sleep:400") == 1
+    });
+    gone.write(&(evaluate_line(1, "departed") + &evaluate_line(2, "departed")));
+    thread::sleep(Duration::from_millis(100));
+    drop(gone);
+    assert_eq!(
+        (client.read()["id"].clone(), client.read()["id"].clone()),
+        (json!(1), json!(3))
+    );
+    assert!(client.evaluate("tab").is_ok());
+    assert_eq!(service.count("evaluate_javascript kept"), 1);
+    assert_eq!(service.count("evaluate_javascript canceled"), 0);
+    assert_eq!(service.count("evaluate_javascript departed"), 0);
+}
+
+fn a_connected_client_does_not_keep_a_large_request() {
+    let service = Service::start(&[]);
+    let mut client = service.client();
+    client.evaluate("tab").unwrap();
+    let before = service.resident();
+    client.evaluate(&"y".repeat(20_000_000)).unwrap();
+    client.evaluate("tab").unwrap();
+    let grown = service.resident().saturating_sub(before);
+    assert!(grown < 8_000, "{grown} KiB stay after a large request");
+}
+
+fn queued_calls_do_not_run_during_shutdown() {
+    let mut service = Service::start(&[]);
+    let mut busy = service.client();
+    busy.evaluate("tab").unwrap();
+    busy.start(
+        1,
+        "evaluate_javascript",
+        json!({"expression": "sleep:5000"}),
+    );
+    wait_for("the slow call must start", || {
+        service.count("evaluate_javascript sleep:5000") == 1
+    });
+    let mut queued: Vec<_> = (0..8).map(|_| service.client()).collect();
+    for client in &mut queued {
+        client.start(1, "evaluate_javascript", json!({"expression": "queued"}));
+    }
+    thread::sleep(Duration::from_millis(100));
+    let commands = service.log().lines().count();
+    service.signal(libc::SIGTERM);
+    assert!(busy.read()["result"]["isError"] == true);
+    let log = service.log();
+    let later: Vec<_> = log
+        .lines()
+        .skip(commands)
+        .filter(|line| *line != "stop")
+        .collect();
+    assert!(later.is_empty(), "{later:?}");
+}
+
+/// Stops the service that the start command launched, also when the test fails.
+struct NextService(PathBuf);
+
+impl Drop for NextService {
+    fn drop(&mut self) {
+        let Some(pid) = fs::read_to_string(self.0.join("next"))
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+        else {
+            return;
+        };
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// The start command ignores requests while the old service runs, like launchd.
+fn a_client_that_arrives_during_shutdown_gets_the_next_service() {
+    let browser = Browser::install("slow", "SlowBrowser");
+    let mut service = Service::start(&["--browser", &browser.program()]);
+    service.client().evaluate("tab").unwrap();
+    wait_for("the browser must be ready", || {
+        PathBuf::from(browser.program())
+            .with_extension("ready")
+            .exists()
+    });
+    let (folder, old) = (service.folder.display().to_string(), service.child.id());
+    let next = NextService(service.folder.clone());
+    let starter = service.folder.join("start");
+    let script = format!(
+        "#!/bin/sh\necho >> {folder}/requests\nkill -0 {old} 2>/dev/null && exit 0\n[ -e {folder}/next ] && exit 0\n{} serve {folder} --lifetime 120 </dev/null >/dev/null 2>&1 &\necho $! > {folder}/next\n",
+        harness().display()
+    );
+    fs::write(&starter, script).unwrap();
+    fs::set_permissions(&starter, fs::Permissions::from_mode(0o700)).unwrap();
+
+    unsafe { libc::kill(old as i32, libc::SIGTERM) };
+    let start = Instant::now();
+    wait_for("the socket must close", || {
+        !service.folder.join("mcp.sock").exists()
+    });
+    assert!(
+        start.elapsed() < Duration::from_millis(700),
+        "clients must not queue at a stopping service"
+    );
+    let mut bridge = Command::new(harness())
+        .args(["bridge", &folder, "--start"])
+        .arg(&starter)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    bridge
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"{\"id\":1,\"method\":\"ping\"}\n")
+        .unwrap();
+    service.child.wait().unwrap();
+    let output = bridge.wait_with_output().unwrap();
+    drop(next);
+    assert_eq!(browser.running(), 0);
+    assert!(output.status.success());
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["id"], 1);
+    let requests = fs::read_to_string(service.folder.join("requests")).unwrap();
+    assert!(requests.lines().count() > 1);
 }

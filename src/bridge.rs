@@ -12,26 +12,31 @@ use std::{
 
 use crate::{Config, service::STATUS, wire};
 
-const START_LIMIT: Duration = Duration::from_secs(15);
+/// Covers a slow shutdown of the previous service and launchd's 10-second restart throttle.
+const START_LIMIT: Duration = Duration::from_secs(25);
+const START_AGAIN: Duration = Duration::from_millis(500);
+
+fn start(command: &[String]) -> bool {
+    Command::new(&command[0])
+        .args(&command[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
 
 fn connect(config: &Config) -> Result<UnixStream, String> {
     let path = config.socket();
     if let Ok(stream) = UnixStream::connect(&path) {
         return Ok(stream);
     }
-    if let Some(label) = &config.label {
-        let service = format!("gui/{}/{label}", unsafe { libc::getuid() });
-        let started = Command::new("/bin/launchctl")
-            .args(["kickstart", &service])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if !started.is_ok_and(|status| status.success()) {
-            return Err("The shared Safari service is not installed or did not start. Run `safari-shared-mcp install`.".into());
-        }
+    let starter = config.starter.as_deref();
+    if starter.is_some_and(|command| !start(command)) {
+        return Err("The shared Safari service is not installed or did not start. Run `safari-shared-mcp install`.".into());
     }
     let deadline = Instant::now() + START_LIMIT;
+    let mut started = Instant::now();
     let mut pause = Duration::from_millis(2);
     loop {
         match UnixStream::connect(&path) {
@@ -44,6 +49,13 @@ fn connect(config: &Config) -> Result<UnixStream, String> {
             Err(_) => thread::sleep(pause),
         }
         pause = (pause * 2).min(Duration::from_millis(100));
+        // launchd ignores a start request while the previous service still shuts down.
+        if let Some(command) = starter
+            && started.elapsed() >= START_AGAIN
+        {
+            start(command);
+            started = Instant::now();
+        }
     }
 }
 
@@ -121,10 +133,9 @@ fn describe(text: &str, details: bool) -> String {
     #[derive(serde::Deserialize)]
     struct Tab {
         handle: String,
-        #[serde(default)]
-        title: String,
-        #[serde(default)]
-        url: String,
+        active: Option<bool>,
+        title: Option<String>,
+        url: Option<String>,
     }
     let Ok(tabs) = serde_json::from_str::<Vec<Tab>>(text) else {
         return "Service: running\nSafari session: none".into();
@@ -135,11 +146,35 @@ fn describe(text: &str, details: bool) -> String {
         format!("Tabs: {}", tabs.len()),
     ];
     if details {
-        // Debug formatting escapes control characters that a page title could send to the terminal.
-        lines.extend(
-            tabs.iter()
-                .map(|tab| format!("{} {:?} {:?}", tab.handle, tab.title, tab.url)),
-        );
+        lines.extend(tabs.iter().map(|tab| {
+            let marker = if tab.active == Some(true) { '*' } else { ' ' };
+            let mut line = format!("{marker} {}", tab.handle);
+            for detail in [&tab.title, &tab.url].into_iter().flatten() {
+                if !detail.is_empty() {
+                    // Debug formatting escapes control characters that a page could send to the terminal.
+                    line += &format!(" {detail:?}");
+                }
+            }
+            line
+        }));
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_shows_only_the_details_that_safari_gives() {
+        let tabs = r#"[{"active":false,"handle":"page-A","url":""},{"active":true,"handle":"page-B","url":"https://example.com/"},{"handle":"page-C","title":"a\u001bb"}]"#;
+        let summary = "Service: running\nSafari session: open\nTabs: 3";
+        assert_eq!(describe(tabs, false), summary);
+        assert_eq!(
+            describe(tabs, true),
+            format!(
+                "{summary}\n  page-A\n* page-B \"https://example.com/\"\n  page-C \"a\\u{{1b}}b\""
+            )
+        );
+    }
 }

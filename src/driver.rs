@@ -17,6 +17,7 @@ use serde_json::value::RawValue;
 use crate::{
     Config,
     safari::{self, Browser},
+    service,
     wire::{self, Lines},
 };
 
@@ -258,6 +259,9 @@ impl Driver {
         id: Option<u64>,
         limit: Duration,
     ) -> Result<Option<Reply>, String> {
+        if service::stopping() {
+            return Err(STOPPING.into());
+        }
         let deadline = Instant::now() + limit;
         loop {
             let Some(process) = &mut self.process else {

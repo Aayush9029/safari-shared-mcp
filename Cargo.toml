@@ -16,6 +16,11 @@ memchr = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 
+# The test program is also its own synthetic driver, service and client, so it needs no other target.
+[[test]]
+name = "service"
+harness = false
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
