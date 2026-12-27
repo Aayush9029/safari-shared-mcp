@@ -1,0 +1,21 @@
+[package]
+name = "safari-shared-mcp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Share one Safari automation session between local MCP clients"
+license = "MIT"
+repository = "https://github.com/Aayush9029/safari-shared-mcp"
+readme = "README.md"
+keywords = ["mcp", "safari", "webdriver", "automation", "macos"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+libc = "0.2"
+memchr = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
