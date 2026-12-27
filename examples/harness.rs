@@ -193,7 +193,7 @@ fn config(folder: &str, options: &[&str]) -> Config {
         profile_end: milliseconds("--profile-ms", 3_600_000),
         starter: option(options, "--start").map(|program| vec![program.into()]),
         call_timeout: milliseconds("--timeout-ms", 10_000),
-        stuck_limit: milliseconds("--stuck-ms", 60_000),
+        read_timeout: milliseconds("--read-ms", 10_000),
         stale_tab: milliseconds("--stale-ms", 3_600_000),
         sweep_every: milliseconds("--sweep-ms", 300_000),
     }
@@ -230,6 +230,7 @@ fn driver(options: &[&str]) {
     let container = option(options, "--container").map(PathBuf::from);
     let mut jar: Option<PathBuf> = None;
     let mut session = false;
+    let mut empty_reads = 0;
     let mut held: Vec<Value> = Vec::new();
     for line in io::stdin().lock().lines() {
         let Ok(line) = line else { return };
@@ -296,6 +297,10 @@ fn driver(options: &[&str]) {
             held.push(id.clone());
             continue;
         }
+        // From now on, Safari itself does not answer.
+        if expression == "wedge" {
+            thread::sleep(Duration::from_secs(120));
+        }
         if arguments["action"] == "dismiss" {
             for id in std::iter::once(id.clone()).chain(held.drain(..)) {
                 let reply = json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": "Dismissed"}]}});
@@ -329,6 +334,20 @@ fn driver(options: &[&str]) {
                 Ok("Closed".into())
             }
             "switch_tab" | "close_tab" => Err("Command failed: no such window".into()),
+            // A page that shows its text only after some reads.
+            "navigate_to_url" | "get_page_content"
+                if empty_reads > 0 || arguments["url"] == "https://slow.example" =>
+            {
+                empty_reads = if name == "navigate_to_url" { 3 } else { empty_reads - 1 };
+                let content = match empty_reads {
+                    0 => format!("root and the text that this page shows with {arguments}"),
+                    _ => "root".into(),
+                };
+                Ok(json!({"content": content, "url": "https://slow.example/"}).to_string())
+            }
+            "screenshot" if arguments["savePath"].is_string() => {
+                Err("Failed to write screenshot to a folder".into())
+            }
             _ if !open.contains(&current) => Err("Command failed: no such window".into()),
             _ => match expression.split_once(':').unwrap_or((expression, "")) {
                 ("jar", "") => {

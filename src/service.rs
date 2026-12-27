@@ -30,27 +30,26 @@ use crate::{
     wire::{self, Lines},
 };
 
-const TAB_FREE: [&str; 4] = ["list_tabs", "create_tab", "switch_tab", "close_tab"];
+pub(crate) const TAB_FREE: [&str; 4] = ["list_tabs", "create_tab", "switch_tab", "close_tab"];
 const VERSIONS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const CANCELED: &str = "notifications/cancelled";
-const CLOSED: &str = "Your tab was closed. Call list_tabs, then switch_tab or create_tab.";
+const CLOSED: &str = "Your tab was closed, perhaps after an hour without use. This call did not run. Call create_tab, or list_tabs and switch_tab.";
 pub(crate) const HELP: &str = "safari-shared/help";
-const PROFILE_TOOLS: [&str; 5] = [
-    "create_profile",
-    "open_profile",
-    "close_profile",
-    "list_profiles",
-    "delete_profile",
+/// The actions of the `profiles` tool. Version 0.2 had one tool for each, and those names still work.
+const PROFILE_ACTIONS: [(&str, &str); 5] = [
+    ("list", "list_profiles"),
+    ("create", "create_profile"),
+    ("open", "open_profile"),
+    ("close", "close_profile"),
+    ("delete", "delete_profile"),
 ];
+/// How often a page that is still empty after its navigation is read again.
+const EMPTY_RETRIES: u32 = 8;
+const EMPTY_PAUSE: Duration = Duration::from_millis(300);
 pub(crate) const STATUS: &str = "safari-shared/status";
-const INSTRUCTIONS: &str = "One Safari session that all agents on this Mac share. A sign-in by one agent works for the others. \
-You get your own tab at the first page call. Use list_tabs and switch_tab to continue in a tab that is already open. \
-Close your tabs when you finish. Do not sign out, and do not close a tab that you did not open. \
-Never start safaridriver yourself: Safari allows one automation session, so a second driver blocks every agent. \
-Two agents must not work in the same tab at the same time. \
-The session ends when nobody uses it, and its sign-ins and data are deleted. That is right for almost all work. \
-Only when a task must use the same sign-in again on a later day, such as a daily check, keep it in a named profile with create_profile, and use open_profile on the later days. \
-Never create a profile for work that ends today. A profile keeps every other agent out of Safari while it is open, so call close_profile as soon as you finish.";
+const INSTRUCTIONS: &str = "One Safari session that all agents on this Mac share, with its sign-ins. Your first page call opens your own tab. \
+Close your tabs when you finish. Leave other agents' tabs alone, and never sign out or start safaridriver. \
+The session and its sign-ins are deleted when nobody uses it. Only when a later day needs the same sign-in, use the profiles tool.";
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
@@ -237,6 +236,8 @@ struct Client<'a> {
     lines: Lines,
     tab: Option<String>,
     profile: Option<String>,
+    /// The options of this client's latest get_page_content call.
+    reading: String,
     generation: u64,
     alive: Arc<()>,
 }
@@ -249,6 +250,7 @@ impl<'a> Client<'a> {
             lines: Lines::default(),
             tab: None,
             profile: None,
+            reading: "{}".into(),
             generation: 0,
             alive: Arc::new(()),
         }
@@ -382,10 +384,7 @@ impl<'a> Client<'a> {
         match driver.tools() {
             Ok(reply) if reply.failed => Answer::Driver(reply),
             Ok(reply) => {
-                let tools = self
-                    .service
-                    .tools
-                    .get_or_init(|| with_profile_tools(reply.body()));
+                let tools = self.service.tools.get_or_init(|| tool_list(reply.body()));
                 Answer::Result(tools.as_str().into())
             }
             Err(error) => Answer::Error(-32603, error),
@@ -431,16 +430,26 @@ impl<'a> Client<'a> {
         #[derive(Default, Deserialize)]
         struct Wanted {
             #[serde(default)]
+            action: String,
+            #[serde(default)]
             name: String,
             #[serde(default)]
             reason: String,
         }
         let wanted: Wanted = serde_json::from_str(arguments).unwrap_or_default();
+        let name = match name {
+            "profiles" => PROFILE_ACTIONS
+                .iter()
+                .find(|(action, _)| *action == wanted.action)
+                .map(|(_, name)| *name)
+                .ok_or("The action is list, create, open, close or delete.")?,
+            name => name,
+        };
         match name {
             "list_profiles" => return Ok(driver.profiles.list(driver.profile()).to_string()),
             "delete_profile" => {
                 if driver.profile() == Some(&wanted.name) {
-                    return Err("This profile is open. Call close_profile first.".into());
+                    return Err("This profile is open. Use the action close first.".into());
                 }
                 driver.discard(&wanted.name)?;
                 return Ok(format!("Deleted the profile `{}`.", wanted.name));
@@ -478,7 +487,7 @@ impl<'a> Client<'a> {
             Ok(driver) => driver,
             Err(answer) => return answer,
         };
-        if PROFILE_TOOLS.contains(&&*call.name) {
+        if call.name == "profiles" || PROFILE_ACTIONS.iter().any(|(_, name)| *name == call.name) {
             let result = self.profile_tool(&mut driver, &call.name, arguments);
             if let Some(tab) = &self.tab {
                 driver.touch(tab, &self.token());
@@ -493,12 +502,20 @@ impl<'a> Client<'a> {
             };
         }
         let result = self.run_tool(&mut driver, &call.name, arguments);
-        driver.blame(self.tab.as_ref());
         if let Some(tab) = &self.tab {
             driver.touch(tab, &self.token());
         }
         match result {
-            Ok(reply) => Answer::Driver(reply),
+            Ok(reply) if call.name == "navigate_to_url" && is_empty_page(&reply) => {
+                drop(driver);
+                self.filled_page(id, reply)
+            }
+            Ok(reply) => {
+                if call.name == "get_page_content" && !arguments.contains("savePath") {
+                    self.reading = arguments.into();
+                }
+                Answer::Driver(reply)
+            }
             Err(error) => {
                 if !driver.ready() {
                     self.tab = None;
@@ -506,6 +523,25 @@ impl<'a> Client<'a> {
                 Answer::tool_error(&error)
             }
         }
+    }
+
+    /// Reads an empty page again until it shows something. Other clients can work during the pauses.
+    fn filled_page(&mut self, id: &str, empty: Reply) -> Answer<'a> {
+        for _ in 0..EMPTY_RETRIES {
+            thread::sleep(EMPTY_PAUSE);
+            let mut driver = match self.driver(id) {
+                Ok(driver) => driver,
+                Err(answer) => return answer,
+            };
+            // Safari also uses the options of the latest get_page_content call for navigations.
+            let reading = self.reading.clone();
+            match self.run_tool(&mut driver, "get_page_content", &reading) {
+                Ok(reply) if is_empty_page(&reply) => {}
+                Ok(reply) if !reply.failed => return Answer::Driver(reply),
+                _ => break,
+            }
+        }
+        Answer::Driver(empty)
     }
 
     fn token(&self) -> Weak<()> {
@@ -518,16 +554,13 @@ impl<'a> Client<'a> {
         name: &str,
         arguments: &str,
     ) -> Result<Reply, String> {
-        if name == "browser_dialogs" && driver.blocked_on(self.tab.as_ref()) {
-            return driver.tool(name, arguments);
-        }
         driver.admit(&self.token())?;
         if self.profile.as_deref() != driver.profile()
             && let Some(name) = self.profile.take()
         {
             self.tab = None;
             return Err(format!(
-                "The profile `{name}` is closed. Its sign-ins are kept. Call open_profile to use it again; this call did not run."
+                "The profile `{name}` is closed. Its sign-ins are kept. Use the profiles action open to use it again; this call did not run."
             ));
         }
         driver.ensure()?;
@@ -564,7 +597,15 @@ impl<'a> Client<'a> {
         } else if !TAB_FREE.contains(&name) {
             self.focus(driver)?;
         }
-        let reply = driver.tool(name, &arguments)?;
+        let mut reply = driver.tool(name, &arguments)?;
+        if name == "screenshot" && reply.failed && reply.body().contains("Failed to write") {
+            // Safari's sandbox cannot write to every folder, but always to its own.
+            let mut map: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(&arguments).unwrap_or_default();
+            if map.remove("savePath").is_some() {
+                reply = driver.tool(name, &serde_json::Value::from(map).to_string())?;
+            }
+        }
         if !reply.failed
             && let Some(handle) = target.handle
         {
@@ -634,39 +675,58 @@ fn greeting(params: &str) -> String {
     .to_string()
 }
 
-/// Adds the profile tools to Safari's tool list.
-fn with_profile_tools(list: &str) -> String {
-    let Ok(mut result) = serde_json::from_str::<serde_json::Value>(list) else {
-        return list.into();
-    };
-    let name = json!({"type": "string", "description": "Lowercase letters, digits and hyphens, such as apple-ads."});
-    let reason = json!({"type": "string", "description": "Which later work needs the same sign-in, and how often."});
-    let named = json!({"type": "object", "properties": {"name": name}, "required": ["name"]});
-    let empty = json!({"type": "object", "properties": {}});
-    let create = json!({"type": "object", "properties": {"name": name, "reason": reason}, "required": ["name", "reason"]});
-    let tools = [
+/// Corrects statements in Safari's descriptions that make calls fail, and adds the profile tool.
+fn tool_list(list: &str) -> String {
+    const CORRECTIONS: [(&str, &str); 5] = [
+        // Safari 27 does not define `$uid` in scripts.
         (
-            "Create a named profile that keeps its sign-ins between sessions, and open it in a new session, in a new tab of yours. Almost never needed: use it only when a task must use the same sign-in again on a later day. Call list_profiles first. Fails while other agents have tabs open. The current normal session ends, and its sign-ins are deleted.",
-            create,
+            " Use `$uid(N)` to reference DOM elements by their UID from get_page_content output (e.g. `return $uid(42).href`).",
+            "",
         ),
+        (" Supports $uid(N) macros.", ""),
         (
-            "Open a named profile with its saved sign-ins in a new session, in a new tab of yours. Fails while other agents have tabs open. The current normal session ends, and its sign-ins are deleted.",
-            named.clone(),
+            "Returns the UUID and info of the new tab.",
+            "Returns its handle.",
         ),
+        (" and `evaluate_javascript` (`$uid(42)`)", ""),
         (
-            "Save the open profile, close its tabs and end its session, so that other agents can use Safari again. Call it as soon as you finish. Your next page call starts a normal session without the sign-ins.",
-            empty.clone(),
+            "When omitted, `text` is treated as a find-in-page search;",
+            "Required for `type`. When omitted, `text` is treated as a find-in-page search;",
         ),
-        (
-            "List the named profiles with their reason, size, creation day and last use.",
-            empty,
-        ),
-        ("Delete a named profile with its sign-ins.", named),
     ];
-    if let Some(list) = result["tools"].as_array_mut() {
-        list.extend(PROFILE_TOOLS.iter().zip(tools).map(|(name, (description, schema))| {
-            json!({"name": name, "description": description, "inputSchema": schema})
+    let mut list = list.to_owned();
+    for (wrong, right) in CORRECTIONS {
+        list = list.replace(wrong, right);
+    }
+    let Ok(mut result) = serde_json::from_str::<serde_json::Value>(&list) else {
+        return list;
+    };
+    if let Some(tools) = result["tools"].as_array_mut() {
+        tools.push(json!({
+            "name": "profiles",
+            "description": "Named sessions that keep their sign-ins for a later day, such as for a daily check. Not for work that ends today. Call `list` first. `create` (name, reason) and `open` (name) end the current session and return a new tab. They fail while other agents have tabs open, and then keep other agents out until you `close`, which saves the profile. `delete` removes one for good.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": PROFILE_ACTIONS.map(|(action, _)| action)},
+                    "name": {"type": "string", "description": "Lowercase letters, digits and hyphens."},
+                    "reason": {"type": "string", "description": "Which later work needs the sign-in."},
+                },
+                "required": ["action"],
+            },
         }));
     }
     result.to_string()
+}
+
+/// Whether a navigation returned before the page showed anything, as many script-driven sites do.
+fn is_empty_page(reply: &Reply) -> bool {
+    #[derive(Deserialize)]
+    struct Page {
+        content: String,
+        url: String,
+    }
+    !reply.failed
+        && serde_json::from_str::<Page>(&reply.text())
+            .is_ok_and(|page| page.url.starts_with("http") && page.content.trim().len() <= 40)
 }

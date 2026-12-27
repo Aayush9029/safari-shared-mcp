@@ -26,15 +26,16 @@ const TESTS: &[(&str, fn())] = tests![
     closed_and_chosen_tabs_never_fall_through_to_another_tab,
     large_results_arrive_whole,
     a_lost_session_reports_once_and_never_replays,
-    a_timed_out_call_blocks_other_page_work_until_it_ends,
+    a_frozen_page_blocks_only_its_own_tab,
     waiting_calls_of_departed_or_canceling_clients_do_not_run,
-    old_tabs_of_departed_clients_close_and_others_stay,
+    unused_tabs_close_and_used_ones_stay,
+    known_failures_of_safari_do_not_reach_the_client,
     only_the_owned_browser_closes_on_shutdown_and_after_a_crash,
     a_blocked_session_fails_after_one_retry_and_recovers_later,
     a_second_service_leaves_the_first_alone,
     the_stdio_client_delivers_answers_after_end_of_input,
     a_closed_dialog_frees_the_call_that_it_blocked,
-    repeated_timeouts_do_not_postpone_recovery,
+    a_safari_that_does_not_answer_is_replaced,
     pipelined_calls_stop_with_a_cancellation_or_a_disconnect,
     a_connected_client_does_not_keep_a_large_request,
     queued_calls_do_not_run_during_shutdown,
@@ -232,7 +233,7 @@ fn protocol_answers_without_a_browser_and_keeps_client_ids() {
     assert_eq!(client.read()["error"]["code"], -32601);
     assert_eq!(
         client.read()["result"]["tools"].as_array().unwrap().len(),
-        22
+        18
     );
     client.write("{\"id\":4,\"method\":\"safari-shared/status\"}\n");
     assert_eq!(
@@ -356,27 +357,6 @@ fn a_lost_session_reports_once_and_never_replays() {
     assert_eq!(service.count("start"), 3);
 }
 
-fn a_timed_out_call_blocks_other_page_work_until_it_ends() {
-    let service = Service::start(&["--timeout-ms", "300"]);
-    let (mut slow, mut other) = (service.client(), service.client());
-    let tab = slow.evaluate("tab").unwrap();
-    other.evaluate("tab").unwrap();
-    assert!(
-        slow.evaluate("sleep:900")
-            .unwrap_err()
-            .contains("did not answer")
-    );
-    assert!(other.evaluate("early").unwrap_err().contains("did not run"));
-    thread::sleep(Duration::from_millis(800));
-    assert_eq!(
-        slow.evaluate("tab").unwrap(),
-        tab,
-        "the late answer belongs to the old call"
-    );
-    assert_eq!(service.count("evaluate_javascript early"), 0);
-    assert_eq!(service.count("start"), 1);
-}
-
 fn waiting_calls_of_departed_or_canceling_clients_do_not_run() {
     let service = Service::start(&[]);
     let (mut busy, mut gone, mut canceling) =
@@ -398,22 +378,21 @@ fn waiting_calls_of_departed_or_canceling_clients_do_not_run() {
     assert_eq!(service.count("evaluate_javascript canceled"), 0);
 }
 
-fn old_tabs_of_departed_clients_close_and_others_stay() {
-    let service = Service::start(&["--stale-ms", "200", "--sweep-ms", "50"]);
-    let (mut gone, mut here) = (service.client(), service.client());
-    let old = gone.evaluate("tab").unwrap();
+fn unused_tabs_close_and_used_ones_stay() {
+    let service = Service::start(&["--stale-ms", "400", "--sweep-ms", "50"]);
+    let (mut gone, mut idle, mut here) = (service.client(), service.client(), service.client());
+    gone.evaluate("tab").unwrap();
+    let forgotten = idle.evaluate("tab").unwrap();
     let kept = here.evaluate("tab").unwrap();
-    let shared = here.call("create_tab", json!({})).unwrap();
-    gone.call("switch_tab", json!({"handle": kept})).unwrap();
     drop(gone);
-    wait_for("the old tab must close", || {
-        service.count("close_tab ") == 1
-    });
-    thread::sleep(Duration::from_millis(400));
-    let open = here.call("list_tabs", json!({})).unwrap();
-    assert!(!open.contains(&old) && open.contains(&kept));
-    assert!(shared.contains(&here.evaluate("tab").unwrap()));
-    assert_eq!(service.count("close_tab "), 1);
+    for _ in 0..12 {
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(here.evaluate("tab").unwrap(), kept);
+    }
+    assert_eq!(service.count("close_tab "), 2);
+    assert!(idle.evaluate("probe").unwrap_err().contains("without use"));
+    assert_eq!(service.count("evaluate_javascript probe"), 0);
+    assert_ne!(idle.evaluate("tab").unwrap(), forgotten);
 }
 
 /// Copies of the harness that look like automation browsers with the same executable name.
@@ -573,27 +552,11 @@ fn a_closed_dialog_frees_the_call_that_it_blocked() {
     let tab = blocked.evaluate("tab").unwrap();
     other.evaluate("tab").unwrap();
     assert!(blocked.evaluate("hold").is_err());
-    let foreign = other.call("browser_dialogs", json!({"action": "dismiss"}));
-    assert!(foreign.unwrap_err().contains("did not run"));
     let dismissed = blocked.call("browser_dialogs", json!({"action": "dismiss"}));
     assert_eq!(dismissed.unwrap(), "Dismissed");
     assert!(other.evaluate("tab").is_ok());
     assert_eq!(blocked.evaluate("tab").unwrap(), tab);
     assert_eq!(service.count("start"), 1);
-}
-
-fn repeated_timeouts_do_not_postpone_recovery() {
-    let service = Service::start(&["--timeout-ms", "150", "--stuck-ms", "500"]);
-    let mut client = service.client();
-    client.evaluate("tab").unwrap();
-    assert!(client.evaluate("hold").is_err());
-    let recovered = (0..8).any(|_| {
-        let error = client.call("browser_dialogs", json!({"action": "hold"}));
-        error.unwrap_err().contains("Safari restarted")
-    });
-    assert!(recovered);
-    assert!(client.evaluate("tab").is_ok());
-    assert_eq!(service.count("start"), 2);
 }
 
 fn evaluate_line(id: u64, expression: &str) -> String {
@@ -936,7 +899,10 @@ fn a_profile_keeps_its_data_across_sessions_and_services() {
     client
         .call("delete_profile", json!({"name": "daily"}))
         .unwrap();
-    assert_eq!(client.call("list_profiles", json!({})).unwrap(), "[]");
+    assert_eq!(
+        client.call("profiles", json!({"action": "list"})).unwrap(),
+        "[]"
+    );
     assert!(
         client
             .call("open_profile", json!({"name": "daily"}))
@@ -991,12 +957,7 @@ fn a_profile_keeps_other_clients_out() {
     assert!(other.call("close_profile", json!({})).is_err());
     assert_eq!(room.service.count("evaluate_javascript probe"), 0);
     room.assert_clean();
-    assert!(
-        daily
-            .evaluate("probe")
-            .unwrap_err()
-            .contains("open_profile")
-    );
+    assert!(daily.evaluate("probe").unwrap_err().contains("is closed"));
     other.evaluate("tab").unwrap();
     assert_eq!(other.evaluate("jar").unwrap(), "");
 }
@@ -1035,4 +996,74 @@ fn data_goes_after_the_last_client_has_left() {
     room.assert_clean();
     assert_eq!(room.browser.running(), 0);
     wait_for("the assistant must exit", || room.assistants().is_empty());
+}
+
+fn known_failures_of_safari_do_not_reach_the_client() {
+    let service = Service::start(&[]);
+    let mut client = service.client();
+    client
+        .call("get_page_content", json!({"format": "markdown"}))
+        .unwrap();
+    let page = client.call("navigate_to_url", json!({"url": "https://slow.example"}));
+    let page = page.unwrap();
+    assert!(
+        page.contains("root and the text") && page.contains("markdown"),
+        "{page}"
+    );
+    assert_eq!(
+        service.count("navigate_to_url "),
+        1,
+        "a navigation is never repeated"
+    );
+    assert!(
+        client
+            .call("screenshot", json!({"savePath": "/no/access.png"}))
+            .is_ok()
+    );
+    assert!(client.call("profiles", json!({"action": "nope"})).is_err());
+}
+
+fn a_frozen_page_blocks_only_its_own_tab() {
+    let service = Service::start(&["--timeout-ms", "200", "--read-ms", "200"]);
+    let (mut frozen, mut other) = (service.client(), service.client());
+    let tab = frozen.evaluate("tab").unwrap();
+    let error = frozen.evaluate("hold").unwrap_err();
+    assert!(
+        error.contains("may have run") && error.contains(&tab),
+        "{error}"
+    );
+    assert!(other.evaluate("tab").is_ok());
+    assert!(
+        frozen
+            .evaluate("early")
+            .unwrap_err()
+            .contains("did not run")
+    );
+    assert_eq!(service.count("evaluate_javascript early"), 0);
+    frozen.call("create_tab", json!({})).unwrap();
+    assert_ne!(frozen.evaluate("tab").unwrap(), tab);
+    frozen.call("close_tab", json!({"handle": tab})).unwrap();
+    assert_eq!(service.count("start"), 1);
+}
+
+fn a_safari_that_does_not_answer_is_replaced() {
+    let service = Service::start(&["--timeout-ms", "200", "--read-ms", "200"]);
+    let (mut client, mut other) = (service.client(), service.client());
+    client.evaluate("tab").unwrap();
+    assert!(client.evaluate("wedge").is_err());
+    assert!(
+        other
+            .evaluate("tab")
+            .unwrap_err()
+            .contains("Safari restarted")
+    );
+    assert!(other.evaluate("tab").is_ok());
+    assert!(
+        client
+            .evaluate("tab")
+            .unwrap_err()
+            .contains("Safari restarted")
+    );
+    assert!(client.evaluate("tab").is_ok());
+    assert_eq!(service.count("start"), 2);
 }

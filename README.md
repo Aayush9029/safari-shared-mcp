@@ -41,25 +41,31 @@ Remove any direct `safaridriver --mcp` registration and add this stdio server to
 
 1. The first client starts a per-user service through launchd. Clients communicate over a private Unix socket. The service runs Apple's built-in Safari MCP driver.
 2. The first page action opens a tab for that client. The service selects the right tab before each page action. To resume a specific tab, use `list_tabs` and `switch_tab`.
-3. Close the tabs you open. The service closes a tab an hour after its last client leaves.
+3. Close the tabs you open. The service closes a tab that nobody used for an hour.
 4. After 30 minutes without calls and without open tabs, the session ends. With tabs open, it ends after six hours without calls. The service then deletes the cookies, sign-ins and site data that Safari stored for the session. Safari itself keeps them on disk. If all clients leave earlier, a small helper process stays until this is done.
 
 ## Keep a sign-in for another day
 
-Most work needs no profile. A task that needs the same sign-in on a later day, such as a daily check, can keep it in a named profile. The server adds these tools to Safari's own.
+Most work needs no profile. A task that needs the same sign-in on a later day, such as a daily check, can keep it in a named profile. The server adds one tool, `profiles`, to Safari's own.
 
-| Tool | Arguments | Effect |
-| --- | --- | --- |
-| `create_profile` | `name`, `reason` | Create an empty profile and open it in a new session. |
-| `open_profile` | `name` | Open it again with its saved sign-ins. |
-| `close_profile` | | Save it and end its session. |
-| `list_profiles` | | Show each name, reason, size, creation day and last use. |
-| `delete_profile` | `name` | Delete it with its sign-ins. |
+| Arguments | Effect |
+| --- | --- |
+| `{"action": "list"}` | Show each name, reason, size, creation day and last use. |
+| `{"action": "create", "name": "…", "reason": "…"}` | Create an empty profile and open it in a new session. |
+| `{"action": "open", "name": "…"}` | Open it again with its saved sign-ins. |
+| `{"action": "close"}` | Save it and end its session. |
+| `{"action": "delete", "name": "…"}` | Delete it with its sign-ins. |
 
 - Opening a profile ends the current session. It fails while other clients have tabs open. While a profile is open, other clients cannot use Safari. It closes after ten minutes without calls.
 - Safari does not store session cookies on disk, so a site that uses only those asks for the sign-in again.
 - Profiles are in `~/Library/Application Support/safari-shared/profiles`, readable only by you. They hold live sign-ins, and backups include them.
 - macOS keeps background services out of Safari's data. The stdio clients therefore do this file work with the access of the app that runs them. Allow that app under **Full Disk Access** in System Settings. Without it, `status` counts the sessions that wait for cleanup, and profiles stay closed.
+
+## Differences from Safari's own server
+
+- When a page is still empty after `navigate_to_url`, the service reads it again for up to about three seconds.
+- When Safari cannot write a screenshot to `savePath`, the service takes it again without that path and returns the path that Safari chose.
+- Safari's descriptions mention `$uid(N)` in scripts, which Safari 27 does not support. The service leaves that out.
 
 ## Manage the service
 
@@ -70,6 +76,6 @@ Most work needs no profile. A task that needs the same sign-in on a later day, s
 | `safari-shared-mcp install --replace` | Restart with the current binary after an upgrade or migration. |
 | `safari-shared-mcp uninstall` | Stop the service and remove its LaunchAgent. |
 
-Wait for active clients to finish before replacing or uninstalling the service. Both end the automation session and its sign-ins. If an action times out, check the page before you repeat it.
+Wait for active clients to finish before replacing or uninstalling the service. Both end the automation session and its sign-ins. When a page does not answer, only its own tab is blocked. Reads give up after 30 seconds and other calls after 150. If an action times out, check the page before you repeat it.
 
 [Build, test and benchmark](PERFORMANCE.md) · [MIT license](LICENSE)

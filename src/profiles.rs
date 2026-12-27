@@ -186,7 +186,7 @@ impl Profiles {
         }
         if self.about(name).is_some() {
             return Err(format!(
-                "Profile `{name}` already exists. Call open_profile."
+                "Profile `{name}` already exists. Use the action open."
             ));
         }
         fs::create_dir_all(self.folder.join(name))
@@ -206,7 +206,7 @@ impl Profiles {
     pub fn touch(&self, name: &str) -> Result<(), String> {
         Self::check(name)?;
         let mut about = self.about(name).ok_or_else(|| {
-            format!("Profile `{name}` does not exist. Call list_profiles to see the profiles.")
+            format!("Profile `{name}` does not exist. Use the action list to see the profiles.")
         })?;
         about.used = seconds();
         self.write(name, &about)

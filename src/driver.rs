@@ -21,7 +21,7 @@ use crate::{
     files::Work,
     profiles::{self, Failure, Helpers, NO_HELPER, Profiles, Session},
     safari::{self, Browser},
-    service,
+    service::{self, TAB_FREE},
     wire::{self, Lines},
 };
 
@@ -29,7 +29,20 @@ pub const LOST: &str = "Safari restarted, so tabs and sign-ins are gone. Open th
 const UNANSWERED: &str =
     "Safari did not answer. The call may have run; check the page before you repeat it.";
 const EXITED: &str = "The Safari driver stopped during the call. The call may have run, and tabs and sign-ins are gone.";
-const BUSY: &str = "Safari is still busy with an earlier call that timed out. This call did not run; try again later.";
+/// Tools that only read, or that Safari itself answers. They are quick unless something hangs.
+const QUICK: [&str; 11] = [
+    "browser_console_messages",
+    "browser_dialogs",
+    "close_tab",
+    "get_network_request",
+    "get_page_content",
+    "list_network_requests",
+    "list_tabs",
+    "page_info",
+    "screenshot",
+    "set_viewport_size",
+    "switch_tab",
+];
 pub const STOPPING: &str = "The shared Safari service is stopping.";
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -111,11 +124,10 @@ struct Process {
     lines: Lines,
 }
 
-/// Timed-out calls that the driver can still be working on.
-struct Stuck {
-    ids: Vec<u64>,
-    since: Instant,
-    tab: Option<String>,
+/// A timed-out call. Safari runs each call in the tab where it started, so only that tab is blocked.
+struct Late {
+    id: u64,
+    tab: String,
 }
 
 struct Tab {
@@ -133,7 +145,9 @@ pub struct Driver {
     ready: bool,
     pub generation: u64,
     next_id: u64,
-    stuck: Option<Stuck>,
+    late: Vec<Late>,
+    timed_out: Option<u64>,
+    current: Option<String>,
     tabs: Vec<Tab>,
     pub helpers: Arc<Helpers>,
     pub profiles: Profiles,
@@ -162,7 +176,9 @@ impl Driver {
             ready: false,
             generation: 0,
             next_id: 0,
-            stuck: None,
+            late: Vec::new(),
+            timed_out: None,
+            current: None,
             tabs: Vec::new(),
             helpers: Arc::default(),
             profiles,
@@ -242,7 +258,8 @@ impl Driver {
             self.note_folders();
         }
         self.ready = false;
-        self.stuck = None;
+        self.late.clear();
+        self.current = None;
         self.tabs.clear();
         self.members.clear();
         let Some(Process {
@@ -346,7 +363,7 @@ impl Driver {
 
     /// Ends the current session and opens a profile in a new one. Returns its first tab.
     pub fn open_profile(&mut self, name: &str, client: &Weak<()>) -> Result<String, String> {
-        self.settle()?;
+        self.settle();
         self.profiles.touch(name)?;
         if self.ready && self.alive() {
             if self.profile() == Some(name) {
@@ -540,12 +557,7 @@ impl Driver {
                     },
                     Ok(None) if writing => dead = true,
                     Ok(None) => {
-                        let stuck = self.stuck.get_or_insert_with(|| Stuck {
-                            ids: Vec::new(),
-                            since: Instant::now(),
-                            tab: None,
-                        });
-                        stuck.ids.extend(id);
+                        self.timed_out = id;
                         return Err(UNANSWERED.into());
                     }
                     Err(_) => dead = true,
@@ -569,12 +581,7 @@ impl Driver {
             let Some((id, reply)) = Reply::parse(std::mem::take(&mut line)) else {
                 continue;
             };
-            if let Some(stuck) = &mut self.stuck {
-                stuck.ids.retain(|late| *late != id);
-                if stuck.ids.is_empty() {
-                    self.stuck = None;
-                }
-            }
+            self.late.retain(|late| late.id != id);
             if wanted == Some(id) {
                 return Some(reply);
             }
@@ -582,47 +589,20 @@ impl Driver {
         None
     }
 
-    /// Refuses work while a timed-out call can still touch the current tab.
-    fn settle(&mut self) -> Result<(), String> {
+    /// Takes late answers, which free their tabs again, and notices a driver that has exited.
+    fn settle(&mut self) {
         loop {
-            // The late answer can already wait behind an earlier one.
+            // A late answer can already wait behind an earlier one.
             self.next_reply(None);
-            if self.stuck.is_none() {
-                return Ok(());
-            }
             let Some(process) = &mut self.process else {
-                self.stuck = None;
-                return Ok(());
+                return;
             };
             match process.lines.fill(process.output.as_fd()) {
                 Ok(count) if count > 0 => {}
-                Err(error) if would_wait(&error) => {
-                    let since = self.stuck.as_ref().map(|stuck| stuck.since.elapsed());
-                    if since < Some(self.config.stuck_limit) {
-                        return Err(BUSY.into());
-                    }
-                    self.stop();
-                }
-                _ => self.stop(),
+                Err(error) if would_wait(&error) => return,
+                _ => return self.stop(),
             }
         }
-    }
-
-    /// Remembers whose call timed out. Only that client may answer a dialog that blocks it.
-    pub fn blame(&mut self, tab: Option<&String>) {
-        if let Some(stuck) = &mut self.stuck
-            && stuck.tab.is_none()
-        {
-            stuck.tab = tab.cloned();
-        }
-    }
-
-    pub fn blocked_on(&self, tab: Option<&String>) -> bool {
-        self.stuck.as_ref().is_some_and(|stuck| {
-            stuck.tab.is_some()
-                && stuck.tab.as_ref() == tab
-                && stuck.since.elapsed() < self.config.stuck_limit
-        })
     }
 
     pub fn ready(&self) -> bool {
@@ -630,14 +610,14 @@ impl Driver {
     }
 
     pub fn tools(&mut self) -> Result<Reply, String> {
-        self.settle()?;
+        self.settle();
         self.start()?;
         self.request("tools/list", "{}", START_TIMEOUT)
     }
 
     /// Opens the automation session if needed.
     pub fn ensure(&mut self) -> Result<(), String> {
-        self.settle()?;
+        self.settle();
         let mut reason = String::new();
         for _ in 0..2 {
             self.start()?;
@@ -674,9 +654,33 @@ impl Driver {
     }
 
     pub fn tool(&mut self, name: &str, arguments: &str) -> Result<Reply, String> {
-        let name = serde_json::Value::from(name);
-        let params = format!(r#"{{"name":{name},"arguments":{arguments}}}"#);
-        let reply = self.request("tools/call", &params, self.config.call_timeout)?;
+        let in_tab = !TAB_FREE.contains(&name);
+        if in_tab
+            && name != "browser_dialogs"
+            && let Some(late) = self
+                .late
+                .iter()
+                .find(|it| self.current.as_ref() == Some(&it.tab))
+        {
+            return Err(format!(
+                "This tab is still busy with an earlier call, so this call did not run. {}",
+                way_on(&late.tab)
+            ));
+        }
+        let quick = QUICK.contains(&name);
+        let limit = match quick {
+            true => self.config.read_timeout,
+            false => self.config.call_timeout,
+        };
+        let params = json!({ "name": name }).to_string();
+        let params = format!(
+            "{},\"arguments\":{arguments}}}",
+            params.trim_end_matches('}')
+        );
+        let reply = match self.request("tools/call", &params, limit) {
+            Ok(reply) => reply,
+            Err(error) => return Err(self.explain(error, name, in_tab, quick)),
+        };
         if reply.failed && reply.body().contains("browser session ended") {
             self.stop();
             return Err(LOST.into());
@@ -687,9 +691,38 @@ impl Driver {
         Ok(reply)
     }
 
+    /// Limits a timeout to the tab that caused it. When Safari itself does not answer, only a new session helps.
+    fn explain(&mut self, error: String, name: &str, in_tab: bool, quick: bool) -> String {
+        let Some(id) = self.timed_out.take() else {
+            return error;
+        };
+        if !in_tab {
+            // A new tab can wait for its page. The tab list tells whether Safari still answers at all.
+            if !quick {
+                return self.handles().err().unwrap_or(error);
+            }
+            self.stop();
+            return LOST.into();
+        }
+        let Some(tab) = self.current.clone() else {
+            return error;
+        };
+        let effect = match quick && name != "browser_dialogs" {
+            true => "The call changed nothing.",
+            false => "The call may have run, so check that before you repeat it.",
+        };
+        let text = format!("The page did not answer. {effect} {}", way_on(&tab));
+        self.late.push(Late { id, tab });
+        text
+    }
+
     pub fn tab_tool(&mut self, name: &str, handle: &str) -> Result<Reply, String> {
-        let arguments = serde_json::json!({ "handle": handle }).to_string();
-        self.tool(name, &arguments)
+        let arguments = json!({ "handle": handle }).to_string();
+        let reply = self.tool(name, &arguments)?;
+        if name == "switch_tab" && !reply.failed {
+            self.current = Some(handle.into());
+        }
+        Ok(reply)
     }
 
     pub fn handles(&mut self) -> Result<Vec<String>, String> {
@@ -707,7 +740,7 @@ impl Driver {
         if !self.ready || !self.alive() {
             return Ok(None);
         }
-        self.settle()?;
+        self.settle();
         match self.ready {
             true => self.tool("list_tabs", "{}").map(Some),
             false => Ok(None),
@@ -738,22 +771,21 @@ impl Driver {
     }
 
     pub fn forget(&mut self, handle: &str) {
+        self.late.retain(|late| late.tab != handle);
         self.tabs.retain(|tab| tab.handle != handle);
     }
 
-    /// Closes tabs whose clients all left long ago, and ends a session that nobody uses.
+    /// Closes tabs that were not used for long, also when their client is still connected, and ends a session that nobody uses.
     pub fn sweep(&mut self) -> Result<(), String> {
         let limit = self.config.stale_tab;
         let mut stale = Vec::new();
         for tab in &mut self.tabs {
             tab.users.retain(|user| user.strong_count() > 0);
-            if !tab.users.is_empty() {
-                tab.used = Instant::now();
-            } else if tab.used.elapsed() >= limit {
+            if tab.used.elapsed() >= limit {
                 stale.push(tab.handle.clone());
             }
         }
-        if !self.ready || !self.alive() || self.stuck.is_some() {
+        if !self.ready || !self.alive() {
             return Ok(());
         }
         if !stale.is_empty() {
@@ -772,6 +804,12 @@ impl Driver {
         }
         Ok(())
     }
+}
+
+fn way_on(tab: &str) -> String {
+    format!(
+        "Other tabs still work: call create_tab to go on in a new tab, and close_tab with the handle {tab} for this one."
+    )
 }
 
 fn would_wait(error: &io::Error) -> bool {

@@ -32,8 +32,8 @@ pub struct Config {
     /// Command that does file work until the session is cleaned up.
     pub assistant: Vec<OsString>,
     pub call_timeout: Duration,
-    /// How long a call may stay unanswered after its timeout before the session is replaced.
-    pub stuck_limit: Duration,
+    /// For calls that only read. A page that hangs would otherwise hold up its agent for long.
+    pub read_timeout: Duration,
     pub stale_tab: Duration,
     /// A session without tabs ends after this time without calls.
     pub idle_end: Duration,
@@ -63,7 +63,7 @@ impl Config {
                 .map(|program| vec![program.into(), "assist".into()])
                 .unwrap_or_default(),
             call_timeout: Duration::from_secs(150),
-            stuck_limit: Duration::from_secs(600),
+            read_timeout: Duration::from_secs(30),
             stale_tab: Duration::from_secs(3600),
             idle_end: Duration::from_secs(30 * 60),
             forgotten_end: Duration::from_secs(6 * 3600),

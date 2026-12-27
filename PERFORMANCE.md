@@ -49,7 +49,7 @@ Five trials alternated which bridge ran first. Each trial measured 13 client sta
 - Enlarging the Unix socket buffers reduced the time to return an 8 MiB reply. The service reuses small buffers and releases large ones.
 - macOS kept large freed allocations resident after repeated large replies. Disabling the large-block cache in the service process reduced retained memory. The service removes that setting before starting the Safari driver.
 - Combining small writes and skipping readiness checks between reads showed no consistent benefit. The service keeps the readiness checks and selects the client's tab before each page action.
-- A late response can arrive in the same read as a dialog response. The service drains buffered replies before checking the socket. More timeouts preserve the original recovery deadline. A timed-out action is never replayed automatically.
+- Safari runs each call in the tab where it started, also when another client selects a different tab before the call ends. A page that does not answer therefore blocks only its own tab. The service matches late answers to their calls, and never repeats a timed-out action automatically.
 - A connected client releases its oversized input buffer after each request. Tests cover an action canceled behind an in-flight call and multiple queued actions from a disconnected client.
 - On shutdown the service stops accepting connections before it waits for the browser. A new client retries the launch request while the old service exits.
 
@@ -64,3 +64,7 @@ Safari creates a data folder with the first tab of an automation session and nev
 A live check used a local page that sets a persistent `HttpOnly` cookie, a session cookie, local storage and IndexedDB. All but the session cookie came back after the profile was closed, after the service restarted and after the service was killed. A normal session saw none of them. No session folder was left at the end.
 
 To repeat checks against the real Safari beside an installed service, stop the shared session first. Then run `live-serve <folder>` and `live-bridge <folder>` from the harness.
+
+## Problems in real use
+
+About 745 calls by Claude and Codex agents on two Macs showed few errors, but 16 of 64 navigations returned an empty page, because the site had not drawn itself yet. Agents then needed one or two more calls. The service now reads such a page again. One page read never returned, and the service then refused all clients for minutes. Reads now end after 30 seconds and affect only that tab. The tool list and server instructions became 1,800 characters shorter.
