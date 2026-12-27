@@ -66,7 +66,7 @@ fn plist(program: &Path, log: &Path) -> String {
 	<key>ProcessType</key>
 	<string>Interactive</string>
 	<key>ExitTimeOut</key>
-	<integer>20</integer>
+	<integer>40</integer>
 	<key>StandardErrorPath</key>
 	<string>{log}</string>
 </dict>
@@ -77,7 +77,7 @@ fn plist(program: &Path, log: &Path) -> String {
 
 fn unload() -> Result<(), String> {
     launchctl(&["bootout", &format!("{}/{LABEL}", domain())])?;
-    for _ in 0..250 {
+    for _ in 0..450 {
         if !is_loaded()? {
             return Ok(());
         }

@@ -26,6 +26,10 @@ pub fn main() {
             Ok(())
         }
         // The command name and arguments imitate an automation browser process.
+        ["--network"] => {
+            network();
+            Ok(())
+        }
         ["--automation"] => {
             unsafe { libc::alarm(120) };
             if env::args()
@@ -34,6 +38,7 @@ pub fn main() {
             {
                 quit_slowly();
             }
+            hold_folders();
             thread::sleep(Duration::from_secs(120));
             Ok(())
         }
@@ -43,6 +48,9 @@ pub fn main() {
             service::serve(config(folder, options))
         }
         ["bridge", folder, options @ ..] => bridge::run(&config(folder, options)),
+        // The real Safari with a private service folder, for checks beside an installed service.
+        ["live-serve", folder] => live(folder).and_then(service::serve),
+        ["live-bridge", folder] => live(folder).and_then(|config| bridge::run(&config)),
         ["bench", options @ ..] => {
             bench(options);
             Ok(())
@@ -53,6 +61,60 @@ pub fn main() {
         eprintln!("{error}");
         std::process::exit(1);
     }
+}
+
+/// Session folders whose data the network process has read, or that the browser has open.
+fn folders(container: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(container).into_iter().flatten().flatten();
+    entries.map(|entry| entry.path()).collect()
+}
+
+/// Imitates the part of Safari that keeps files of its session open, and starts the network process.
+fn hold_folders() {
+    let Some(container) = env::var_os("SSM_CONTAINER").map(PathBuf::from) else {
+        return;
+    };
+    let program = env::current_exe().unwrap();
+    let network = PathBuf::from(format!("{}-net", program.display()));
+    let mut child = Command::new(network).arg("--network").spawn().unwrap();
+    let mut held = Vec::new();
+    loop {
+        for folder in folders(&container) {
+            let marker = folder.join("SearchHistory/held");
+            if folder.join("SearchHistory").exists() && !marker.exists() {
+                held.push(fs::File::create(marker).unwrap());
+            }
+        }
+        let _ = child.try_wait();
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Imitates WebKit's network process: it reads the cookies of a new folder one time.
+fn network() {
+    let container = PathBuf::from(env::var_os("SSM_CONTAINER").unwrap());
+    let browser = std::os::unix::process::parent_id();
+    unsafe { libc::alarm(120) };
+    while std::os::unix::process::parent_id() == browser {
+        for folder in folders(&container) {
+            let loaded = folder.join("SearchHistory/loaded");
+            if folder.join("SearchHistory").exists() && !loaded.exists() {
+                let jar = fs::read_to_string(folder.join("Cookies/jar")).unwrap_or_default();
+                let _ = fs::write(loaded, jar);
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn parent(pid: i32) -> i32 {
+    let output = Command::new("/bin/ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .output();
+    let text = String::from_utf8_lossy(&output.unwrap().stdout)
+        .trim()
+        .to_owned();
+    text.parse().unwrap_or(-1)
 }
 
 /// Imitates a browser that needs a second to quit.
@@ -69,6 +131,17 @@ fn quit_slowly() {
     std::process::exit(0);
 }
 
+fn live(folder: &str) -> Result<Config, String> {
+    let idle = Duration::from_secs(8);
+    Ok(Config {
+        folder: folder.into(),
+        starter: None,
+        idle_end: idle,
+        sweep_every: Duration::from_secs(1),
+        ..Config::system()?
+    })
+}
+
 fn option<'a>(options: &[&'a str], name: &str) -> Option<&'a str> {
     let index = options.iter().position(|word| *word == name)?;
     options.get(index + 1).copied()
@@ -82,13 +155,23 @@ fn config(folder: &str, options: &[&str]) -> Config {
     let program = env::current_exe().unwrap().to_string_lossy().into_owned();
     let mut driver = vec![program, "driver".into()];
     driver.extend(options.iter().map(|word| word.to_string()));
+    let suffix = option(options, "--browser")
+        .and_then(|path| path.rfind('/').map(|index| path[index..].to_owned()))
+        .unwrap_or_else(|| "/no-browser".into());
     let milliseconds = |name, default| Duration::from_millis(number(options, name, default));
     Config {
         folder: folder.into(),
         driver,
-        browser: option(options, "--browser")
-            .and_then(|path| path.rfind('/').map(|index| path[index..].into()))
-            .unwrap_or_else(|| "/no-browser".into()),
+        network: format!("{suffix}-net"),
+        browser: suffix,
+        owner: parent,
+        container: option(options, "--container").map_or_else(
+            || PathBuf::from(folder).join("SafariAutomation"),
+            PathBuf::from,
+        ),
+        idle_end: milliseconds("--idle-ms", 3_600_000),
+        forgotten_end: milliseconds("--forgotten-ms", 3_600_000),
+        profile_end: milliseconds("--profile-ms", 3_600_000),
         starter: option(options, "--start").map(|program| vec![program.into()]),
         call_timeout: milliseconds("--timeout-ms", 10_000),
         stuck_limit: milliseconds("--stuck-ms", 60_000),
@@ -125,6 +208,8 @@ fn driver(options: &[&str]) {
         tab
     };
     let mut commands = 0;
+    let container = option(options, "--container").map(PathBuf::from);
+    let mut jar: Option<PathBuf> = None;
     let mut session = false;
     let mut held: Vec<Value> = Vec::new();
     for line in io::stdin().lock().lines() {
@@ -171,12 +256,15 @@ fn driver(options: &[&str]) {
                 continue;
             }
             session = true;
-            current = add(&mut open);
+            if container.is_none() {
+                current = add(&mut open);
+            }
             if let Some(program) = browser {
                 // Like Safari, the browser outlives its driver.
                 #[allow(clippy::zombie_processes)]
                 let _ = Command::new(program)
                     .arg("--automation")
+                    .envs(container.iter().map(|path| ("SSM_CONTAINER", path)))
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -207,6 +295,9 @@ fn driver(options: &[&str]) {
             )
             .to_string()),
             "create_tab" => {
+                if let (Some(container), None) = (&container, &jar) {
+                    jar = Some(new_folder(container));
+                }
  current = add(&mut open);
  Ok(json!({"handle": current, "url": arguments["url"]}).to_string())
  }
@@ -221,6 +312,16 @@ fn driver(options: &[&str]) {
             "switch_tab" | "close_tab" => Err("Command failed: no such window".into()),
             _ if !open.contains(&current) => Err("Command failed: no such window".into()),
             _ => match expression.split_once(':').unwrap_or((expression, "")) {
+                ("jar", "") => {
+                    let folder = jar.as_ref().unwrap();
+                    Ok(fs::read_to_string(folder.join("SearchHistory/loaded")).unwrap())
+                }
+                ("jar", value) => {
+                    let folder = jar.as_ref().unwrap();
+                    fs::write(folder.join("Cookies/jar"), value).unwrap();
+                    fs::write(folder.join("SearchHistory/loaded"), value).unwrap();
+                    Ok(String::new())
+                }
                 ("crash", _) => std::process::exit(1),
                 ("ended", _) => Err("The browser session ended".into()),
                 ("commands", _) => Ok(commands.to_string()),
@@ -237,6 +338,22 @@ fn driver(options: &[&str]) {
         reply(json!({"isError": failed, "content": [{"type": "text", "text": text}]}));
     }
     note("stop");
+}
+
+/// Creates a session folder like Safari does, and waits until the other processes use it.
+fn new_folder(container: &Path) -> PathBuf {
+    let time = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos() as u64 & 0xFFFF_FFFF_FFFF;
+    let id = format!("{:08X}-0000-0000-0000-{time:012X}", std::process::id());
+    let folder = container.join(id);
+    for name in ["Cookies", "NetworkCache", "SearchHistory"] {
+        fs::create_dir_all(folder.join(name)).unwrap();
+    }
+    fs::write(folder.join("NetworkCache/big"), vec![0; 100_000]).unwrap();
+    let marks = ["SearchHistory/held", "SearchHistory/loaded"];
+    while !marks.iter().all(|mark| folder.join(mark).exists()) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    folder
 }
 
 struct Agent {

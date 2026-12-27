@@ -10,7 +10,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{Config, service::STATUS, wire};
+use crate::{
+    Config, files,
+    service::{HELP, STATUS},
+    wire,
+};
 
 /// Covers a slow shutdown of the previous service and launchd's 10-second restart throttle.
 const START_LIMIT: Duration = Duration::from_secs(25);
@@ -71,6 +75,21 @@ fn copy(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
     }
 }
 
+/// Does file work for the service, with the access of the app that started this client.
+fn help(config: &Config) -> io::Result<()> {
+    let stream = UnixStream::connect(config.socket())?;
+    (&stream).write_all(format!("{{\"id\":1,\"method\":\"{HELP}\"}}\n").as_bytes())?;
+    for line in BufReader::new(&stream).lines() {
+        let Ok(work) = serde_json::from_str(&line?) else {
+            // An older service does not know the request.
+            break;
+        };
+        let answer = files::perform(&config.container, work);
+        (&stream).write_all(format!("{answer}\n").as_bytes())?;
+    }
+    Ok(())
+}
+
 /// Connects standard input and output to the service. After end of input, pending answers still arrive.
 pub fn run(config: &Config) -> Result<(), String> {
     let stream = connect(config)?;
@@ -82,6 +101,8 @@ pub fn run(config: &Config) -> Result<(), String> {
     ) else {
         return Err("Standard input or output is closed.".into());
     };
+    let helper = config.clone();
+    thread::spawn(move || help(&helper));
     let requests = stream.try_clone().map_err(|error| error.to_string())?;
     let finished = Arc::new(AtomicBool::new(false));
     let input_finished = Arc::clone(&finished);
@@ -125,7 +146,16 @@ pub fn status(config: &Config, tabs: bool) -> Result<String, String> {
     let text: Vec<_> = parts.filter_map(|part| part["text"].as_str()).collect();
     match reply["result"]["isError"].as_bool() {
         Some(true) => Err(text.join("\n")),
-        _ => Ok(describe(&text.join("\n"), tabs)),
+        _ => {
+            let mut lines = describe(&text.join("\n"), tabs);
+            if let Some(profile) = reply["result"]["profile"].as_str() {
+                lines += &format!("\nProfile: {profile}");
+            }
+            if let Some(count) = reply["result"]["leftovers"].as_u64().filter(|it| *it > 0) {
+                lines += &format!("\nEnded sessions that wait for cleanup: {count}");
+            }
+            Ok(lines)
+        }
     }
 }
 

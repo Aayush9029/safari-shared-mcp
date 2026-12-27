@@ -39,13 +39,18 @@ const TESTS: &[(&str, fn())] = tests![
     a_connected_client_does_not_keep_a_large_request,
     queued_calls_do_not_run_during_shutdown,
     a_client_that_arrives_during_shutdown_gets_the_next_service,
+    an_unused_session_leaves_no_data,
+    a_profile_keeps_its_data_across_sessions_and_services,
+    a_crashed_service_saves_the_profile_and_cleans_up_later,
+    a_profile_keeps_other_clients_out,
+    data_waits_for_a_client_with_file_access,
 ];
 
 /// Runs the tests whose names contain any given word, or acts as a synthetic process.
 fn main() {
     let words: Vec<_> = std::env::args().skip(1).collect();
     let role = words.first().map(String::as_str);
-    if let Some("driver" | "serve" | "bridge" | "--automation") = role {
+    if let Some("driver" | "serve" | "bridge" | "--automation" | "--network") = role {
         return synthetic::main();
     }
     let filters: Vec<_> = words.iter().filter(|word| !word.starts_with('-')).collect();
@@ -226,7 +231,7 @@ fn protocol_answers_without_a_browser_and_keeps_client_ids() {
     assert_eq!(client.read()["error"]["code"], -32601);
     assert_eq!(
         client.read()["result"]["tools"].as_array().unwrap().len(),
-        17
+        22
     );
     client.write("{\"id\":4,\"method\":\"safari-shared/status\"}\n");
     assert_eq!(
@@ -416,11 +421,12 @@ fn old_tabs_of_departed_clients_close_and_others_stay() {
 struct Browser(PathBuf, String);
 
 impl Browser {
-    fn install(folder: &str, name: &'static str) -> Self {
+    fn install(folder: &str, name: &str) -> Self {
         let root = PathBuf::from(format!("/tmp/ssm-app-{}/{folder}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         let browser = Self(root, format!("{}-{name}", std::process::id()));
         fs::copy(harness(), browser.program()).unwrap();
+        fs::copy(harness(), format!("{}-net", browser.program())).unwrap();
         browser
     }
 
@@ -735,4 +741,254 @@ fn a_client_that_arrives_during_shutdown_gets_the_next_service() {
     assert_eq!(reply["id"], 1);
     let requests = fs::read_to_string(service.folder.join("requests")).unwrap();
     assert!(requests.lines().count() > 1);
+}
+
+/// A service with session folders, and a stdio client that does its file work.
+struct Room {
+    helper: Option<Child>,
+    service: Service,
+    browser: Browser,
+    container: PathBuf,
+}
+
+impl Room {
+    fn open(name: &str, options: &[&str]) -> Self {
+        let browser = Browser::install(name, &format!("{name}-FakeBrowser"));
+        let container = browser.0.join("SafariAutomation");
+        fs::create_dir_all(container.join("11111111-1111-1111-1111-111111111111")).unwrap();
+        let service = Service::start(&Self::options(&browser, &container, options));
+        let mut room = Self {
+            helper: None,
+            service,
+            browser,
+            container,
+        };
+        room.connect_helper();
+        room
+    }
+
+    fn options<'a>(browser: &Browser, container: &Path, more: &[&'a str]) -> Vec<&'a str> {
+        let program = Box::leak(browser.program().into_boxed_str());
+        let container = Box::leak(container.display().to_string().into_boxed_str());
+        [&["--browser", &*program, "--container", &*container], more].concat()
+    }
+
+    fn connect_helper(&mut self) {
+        let helper = Command::new(harness())
+            .arg("bridge")
+            .arg(&self.service.folder)
+            .arg("--container")
+            .arg(&self.container)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        self.helper = Some(helper.unwrap());
+    }
+
+    fn drop_helper(&mut self) {
+        if let Some(mut helper) = self.helper.take() {
+            let _ = helper.kill();
+            let _ = helper.wait();
+        }
+    }
+
+    fn restart(&mut self, signal: i32) {
+        self.service.signal(signal);
+        self.drop_helper();
+        let options = Self::options(&self.browser, &self.container, &[]);
+        self.service.child = Service::spawn(&self.service.folder, &options);
+    }
+
+    /// Folders of sessions, without the one that another driver left before the test.
+    fn folders(&self) -> usize {
+        fs::read_dir(&self.container).unwrap().count() - 1
+    }
+
+    fn assert_clean(&self) {
+        wait_for("the session folders must go", || self.folders() == 0);
+        assert!(
+            self.container
+                .join("11111111-1111-1111-1111-111111111111")
+                .exists()
+        );
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        self.drop_helper();
+    }
+}
+
+fn an_unused_session_leaves_no_data() {
+    let room = Room::open("idle", &["--idle-ms", "400", "--sweep-ms", "50"]);
+    let mut client = room.service.client();
+    let tab = client.evaluate("tab").unwrap();
+    client.evaluate("jar:secret").unwrap();
+    thread::sleep(Duration::from_millis(700));
+    assert_eq!(
+        (room.folders(), room.browser.running()),
+        (1, 1),
+        "an open tab keeps the session"
+    );
+    client.call("close_tab", json!({"handle": tab})).unwrap();
+    room.assert_clean();
+    assert_eq!(room.browser.running(), 0);
+    client.evaluate("tab").unwrap();
+    assert_eq!(
+        client.evaluate("jar").unwrap(),
+        "",
+        "a new session starts empty"
+    );
+}
+
+fn a_profile_keeps_its_data_across_sessions_and_services() {
+    let mut room = Room::open("keep", &[]);
+    let mut client = room.service.client();
+    let create = json!({"name": "daily", "reason": "daily check of a test page"});
+    assert!(
+        client
+            .call("create_profile", json!({"name": "daily"}))
+            .is_err()
+    );
+    assert!(
+        client
+            .call(
+                "create_profile",
+                json!({"name": "../x", "reason": "daily check of x"})
+            )
+            .is_err()
+    );
+    client.call("create_profile", create.clone()).unwrap();
+    client.evaluate("jar:first").unwrap();
+    client.call("close_profile", json!({})).unwrap();
+    room.assert_clean();
+    client.evaluate("tab").unwrap();
+    assert_eq!(
+        client.evaluate("jar").unwrap(),
+        "",
+        "normal sessions never see a profile"
+    );
+    assert!(
+        client
+            .call("create_profile", create)
+            .unwrap_err()
+            .contains("already exists")
+    );
+
+    client
+        .call("open_profile", json!({"name": "daily"}))
+        .unwrap();
+    assert_eq!(client.evaluate("jar").unwrap(), "first");
+    client.evaluate("jar:second").unwrap();
+    room.restart(libc::SIGTERM);
+    room.connect_helper();
+    room.assert_clean();
+    let mut client = room.service.client();
+    client
+        .call("open_profile", json!({"name": "daily"}))
+        .unwrap();
+    assert_eq!(
+        client.evaluate("jar").unwrap(),
+        "second",
+        "a clean stop saves the profile"
+    );
+    assert!(
+        client
+            .call("delete_profile", json!({"name": "daily"}))
+            .is_err()
+    );
+    client.call("close_profile", json!({})).unwrap();
+
+    let saved = room.service.folder.join("profiles/daily/data");
+    assert!(saved.join("Cookies/jar").exists() && !saved.join("NetworkCache").exists());
+    let list = client.call("list_profiles", json!({})).unwrap();
+    assert!(list.contains("daily check of a test page") && list.contains("last_used"));
+    client
+        .call("delete_profile", json!({"name": "daily"}))
+        .unwrap();
+    assert_eq!(client.call("list_profiles", json!({})).unwrap(), "[]");
+    assert!(
+        client
+            .call("open_profile", json!({"name": "daily"}))
+            .is_err()
+    );
+    room.assert_clean();
+}
+
+fn a_crashed_service_saves_the_profile_and_cleans_up_later() {
+    let mut room = Room::open("crash", &[]);
+    let mut client = room.service.client();
+    client
+        .call(
+            "create_profile",
+            json!({"name": "daily", "reason": "daily check of a page"}),
+        )
+        .unwrap();
+    client.evaluate("jar:kept").unwrap();
+    room.restart(libc::SIGKILL);
+    room.connect_helper();
+    room.assert_clean();
+    let mut client = room.service.client();
+    client
+        .call("open_profile", json!({"name": "daily"}))
+        .unwrap();
+    assert_eq!(client.evaluate("jar").unwrap(), "kept");
+    client.call("close_profile", json!({})).unwrap();
+
+    client.evaluate("jar:secret").unwrap();
+    room.restart(libc::SIGKILL);
+    room.connect_helper();
+    room.assert_clean();
+}
+
+fn a_profile_keeps_other_clients_out() {
+    let room = Room::open("share", &["--profile-ms", "600", "--sweep-ms", "50"]);
+    let (mut daily, mut other) = (room.service.client(), room.service.client());
+    let tab = other.evaluate("tab").unwrap();
+    let create = json!({"name": "daily", "reason": "daily check of a page"});
+    let refused = daily.call("create_profile", create.clone()).unwrap_err();
+    assert!(refused.contains("Other agents have tabs open"));
+    assert_eq!(daily.call("list_profiles", json!({})).unwrap(), "[]");
+    other.call("close_tab", json!({"handle": tab})).unwrap();
+    daily.call("create_profile", create).unwrap();
+    daily.evaluate("jar:mine").unwrap();
+    assert!(
+        other
+            .evaluate("probe")
+            .unwrap_err()
+            .contains("Another agent has the profile")
+    );
+    assert!(other.call("close_profile", json!({})).is_err());
+    assert_eq!(room.service.count("evaluate_javascript probe"), 0);
+    room.assert_clean();
+    assert!(
+        daily
+            .evaluate("probe")
+            .unwrap_err()
+            .contains("open_profile")
+    );
+    other.evaluate("tab").unwrap();
+    assert_eq!(other.evaluate("jar").unwrap(), "");
+}
+
+fn data_waits_for_a_client_with_file_access() {
+    let mut room = Room::open("wait", &["--idle-ms", "300", "--sweep-ms", "50"]);
+    let mut client = room.service.client();
+    let tab = client.evaluate("tab").unwrap();
+    room.drop_helper();
+    client.call("close_tab", json!({"handle": tab})).unwrap();
+    wait_for("the session must end", || room.browser.running() == 0);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(room.folders(), 1);
+    let create = json!({"name": "daily", "reason": "daily check of a page"});
+    assert!(
+        client
+            .call("create_profile", create)
+            .unwrap_err()
+            .contains("Full Disk Access")
+    );
+    room.connect_helper();
+    room.assert_clean();
 }

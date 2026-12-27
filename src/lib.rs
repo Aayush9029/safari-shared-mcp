@@ -2,7 +2,9 @@
 
 pub mod bridge;
 mod driver;
+mod files;
 pub mod launchd;
+mod profiles;
 mod safari;
 pub mod service;
 mod wire;
@@ -19,12 +21,24 @@ pub struct Config {
     pub driver: Vec<String>,
     /// Suffix of the executable path of the browser that the driver launches.
     pub browser: String,
+    /// Suffix of the executable path of the browser's network process.
+    pub network: String,
+    /// Finds the app that a helper process belongs to.
+    pub owner: fn(i32) -> i32,
+    /// Where the browser keeps one folder for each automation session.
+    pub container: PathBuf,
     /// Command that starts the service when the socket does not answer.
     pub starter: Option<Vec<String>>,
     pub call_timeout: Duration,
     /// How long a call may stay unanswered after its timeout before the session is replaced.
     pub stuck_limit: Duration,
     pub stale_tab: Duration,
+    /// A session without tabs ends after this time without calls.
+    pub idle_end: Duration,
+    /// A session with open tabs ends after this time without calls.
+    pub forgotten_end: Duration,
+    /// A named profile closes after this time without calls, because it keeps other clients out.
+    pub profile_end: Duration,
     pub sweep_every: Duration,
 }
 
@@ -34,6 +48,10 @@ impl Config {
             folder: home()?.join("Library/Application Support/safari-shared"),
             driver: vec!["/usr/bin/safaridriver".into(), "--mcp".into()],
             browser: "/Safari.app/Contents/MacOS/Safari".into(),
+            network: "/com.apple.WebKit.Networking".into(),
+            owner: safari::owner,
+            container: home()?
+                .join("Library/Containers/com.apple.Safari/Data/tmp/SafariAutomation"),
             starter: Some(vec![
                 "/bin/launchctl".into(),
                 "kickstart".into(),
@@ -42,7 +60,10 @@ impl Config {
             call_timeout: Duration::from_secs(150),
             stuck_limit: Duration::from_secs(600),
             stale_tab: Duration::from_secs(3600),
-            sweep_every: Duration::from_secs(300),
+            idle_end: Duration::from_secs(30 * 60),
+            forgotten_end: Duration::from_secs(6 * 3600),
+            profile_end: Duration::from_secs(10 * 60),
+            sweep_every: Duration::from_secs(30),
         })
     }
 

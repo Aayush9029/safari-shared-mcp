@@ -56,3 +56,11 @@ Five trials alternated which bridge ran first. Each trial measured 13 client sta
 ## Live checks
 
 On both Macs, two concurrent MCP clients discovered Safari's 17 tools. They used separate blank tabs, read distinct page markers 40 times and transferred a 256 KiB result. Four more clients then tested automatic tab creation, 36 concurrent reads, handling of a closed tab and an explicit handoff. Both tests closed their tabs and left the Safari profile directory counts unchanged.
+
+## Session data and profiles
+
+Safari creates a data folder with the first tab of an automation session and never deletes it. It also has no option to open an earlier folder. To restore a profile, the service pauses the network process of its own Safari, opens the first tab, copies the saved data into the new folder and lets the process continue. The process then reads the restored data. Opening a profile took about 1.2 seconds on an M5 Pro, and closing one 0.3 seconds.
+
+A live check used a local page that sets a persistent `HttpOnly` cookie, a session cookie, local storage and IndexedDB. All but the session cookie came back after the profile was closed, after the service restarted and after the service was killed. A normal session saw none of them. No session folder was left at the end.
+
+To repeat checks against the real Safari beside an installed service, stop the shared session first. Then run `live-serve <folder>` and `live-bridge <folder>` from the harness.

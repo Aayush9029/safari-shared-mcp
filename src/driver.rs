@@ -1,21 +1,25 @@
 use std::{
+    fs,
     io::{self, Write},
     ops::Range,
     os::{
         fd::{AsFd, AsRawFd, RawFd},
         unix::process::CommandExt,
     },
+    path::PathBuf,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    sync::Weak,
+    sync::{Arc, Weak},
     thread,
     time::{Duration, Instant},
 };
 
 use serde::Deserialize;
-use serde_json::value::RawValue;
+use serde_json::{json, value::RawValue};
 
 use crate::{
     Config,
+    files::Work,
+    profiles::{self, Failure, Helpers, NO_HELPER, Profiles, Session},
     safari::{self, Browser},
     service,
     wire::{self, Lines},
@@ -131,12 +135,25 @@ pub struct Driver {
     next_id: u64,
     stuck: Option<Stuck>,
     tabs: Vec<Tab>,
+    pub helpers: Arc<Helpers>,
+    pub profiles: Profiles,
+    /// The current session.
+    live: Session,
+    /// Ended sessions whose folders still exist.
+    ended: Vec<Session>,
+    members: Vec<Weak<()>>,
+    used: Instant,
 }
 
 impl Driver {
     /// `shutdown` becomes readable when the service stops, which ends every wait.
     pub fn new(config: Config, shutdown: RawFd) -> Self {
-        let browser = Browser::new(config.browser.clone(), config.folder.join("safari.owned"));
+        let browser = Browser::new(&config);
+        let ended = fs::read(config.folder.join("sessions.json"))
+            .ok()
+            .and_then(|text| serde_json::from_slice(&text).ok())
+            .unwrap_or_default();
+        let profiles = Profiles::new(&config.folder);
         Self {
             config,
             browser,
@@ -147,6 +164,12 @@ impl Driver {
             next_id: 0,
             stuck: None,
             tabs: Vec::new(),
+            helpers: Arc::default(),
+            profiles,
+            live: Session::default(),
+            ended,
+            members: Vec::new(),
+            used: Instant::now(),
         }
     }
 
@@ -215,9 +238,13 @@ impl Driver {
 
     /// Ends the driver and the browser it launched. Closing its input lets it exit on its own first.
     pub fn stop(&mut self) {
+        if self.ready {
+            self.note_folders();
+        }
         self.ready = false;
         self.stuck = None;
         self.tabs.clear();
+        self.members.clear();
         let Some(Process {
             mut child, input, ..
         }) = self.process.take()
@@ -236,6 +263,209 @@ impl Driver {
             thread::sleep(Duration::from_millis(5));
         }
         self.browser.close();
+        if self.live != Session::default() {
+            self.ended.push(std::mem::take(&mut self.live));
+        }
+        self.clean();
+    }
+
+    /// Records which folders belong to the session, so that a crash cannot leave them behind.
+    fn note_folders(&mut self) {
+        let before = self.live.folders.len();
+        for folder in self.browser.folders() {
+            if !self.live.folders.contains(&folder) {
+                self.live.folders.push(folder);
+            }
+        }
+        if self.live.folders.len() != before {
+            self.record();
+        }
+    }
+
+    fn record(&self) {
+        let current = Some(&self.live).filter(|live| **live != Session::default());
+        let sessions: Vec<_> = self.ended.iter().chain(current).collect();
+        let path = self.config.folder.join("sessions.json");
+        if let Err(error) = profiles::write_private(&path, &json!(sessions)) {
+            eprintln!("{error}");
+        }
+    }
+
+    /// Saves the profiles of ended sessions and deletes their folders. What fails stays recorded.
+    pub fn clean(&mut self) {
+        if self.ended.is_empty() || !(self.process.is_some() || self.browser.close()) {
+            return self.record();
+        }
+        let helpers = Arc::clone(&self.helpers);
+        for session in &mut self.ended {
+            if let (Some(profile), Some(folder)) = (&session.profile, session.folders.first()) {
+                let work = Work::Save {
+                    folder: folder.clone(),
+                    to: self.profiles.data(profile),
+                };
+                match helpers.ask(&work) {
+                    Ok(_) | Err(Failure::Missing) => session.profile = None,
+                    Err(Failure::Other(_)) => continue,
+                }
+            }
+            session.folders.retain(|folder| {
+                let work = Work::Remove {
+                    folder: folder.clone(),
+                };
+                matches!(helpers.ask(&work), Err(Failure::Other(_)))
+            });
+        }
+        self.ended.retain(|session| !session.folders.is_empty());
+        self.record();
+    }
+
+    pub fn leftovers(&self) -> usize {
+        self.ended.iter().map(|session| session.folders.len()).sum()
+    }
+
+    pub fn profile(&self) -> Option<&str> {
+        self.live.profile.as_deref()
+    }
+
+    /// Keeps other clients out of an open profile, and notes that the session is in use.
+    pub fn admit(&mut self, client: &Weak<()>) -> Result<(), String> {
+        if let Some(name) = self.profile()
+            && !self.members.iter().any(|member| member.ptr_eq(client))
+        {
+            return Err(format!(
+                "Another agent has the profile `{name}` open, and Safari allows one session. This call did not run. Try again in a few minutes; the profile closes by itself when it is not used."
+            ));
+        }
+        self.used = Instant::now();
+        Ok(())
+    }
+
+    /// Ends the current session and opens a profile in a new one. Returns its first tab.
+    pub fn open_profile(&mut self, name: &str, client: &Weak<()>) -> Result<String, String> {
+        self.settle()?;
+        self.profiles.touch(name)?;
+        if self.ready && self.alive() {
+            if self.profile() == Some(name) {
+                self.members.push(client.clone());
+                return self.first_tab();
+            }
+            let open = self.handles()?;
+            let busy = self.tabs.iter().any(|tab| {
+                open.contains(&tab.handle)
+                    && tab
+                        .users
+                        .iter()
+                        .any(|user| user.strong_count() > 0 && !user.ptr_eq(client))
+            });
+            if busy {
+                return Err("Other agents have tabs open, and a profile needs a session of its own. Try again when they are done.".into());
+            }
+        }
+        // Without file access the sign-ins of the profile could be neither loaded nor saved.
+        self.helpers.wait();
+        let known = self.helpers.ask(&Work::Folders)?;
+        let known: Vec<String> = serde_json::from_value(known).unwrap_or_default();
+        self.stop();
+        if self
+            .ended
+            .iter()
+            .any(|it| it.profile.as_deref() == Some(name))
+        {
+            return Err(
+                "The last session of this profile is not saved yet. Try again later.".into(),
+            );
+        }
+        self.ensure()?;
+        let from = self.profiles.data(name);
+        let tab = match from.exists() {
+            true => self.restored_tab(from, known),
+            false => self.first_tab(),
+        };
+        if tab.is_err() || self.live.folders.is_empty() {
+            // No profile is set yet, so the saved data stays as it is.
+            self.stop();
+            return Err(tab
+                .err()
+                .unwrap_or_else(|| "Safari's data folder was not found.".into()));
+        }
+        self.live.profile = Some(name.into());
+        self.record();
+        self.members.push(client.clone());
+        self.used = Instant::now();
+        tab
+    }
+
+    fn first_tab(&mut self) -> Result<String, String> {
+        let reply = self.tool("create_tab", "{}")?;
+        self.note_folders();
+        self.tab_of(&reply)
+    }
+
+    fn tab_of(&self, reply: &Reply) -> Result<String, String> {
+        serde_json::from_str::<TabInfo>(&reply.text())
+            .map(|tab| tab.handle)
+            .map_err(|_| format!("Could not open a tab: {}", reply.text()))
+    }
+
+    /// Safari chooses a new folder with the first tab, and its network process then reads that folder
+    /// once. With the process paused, the saved data gets there first.
+    fn restored_tab(&mut self, from: PathBuf, known: Vec<String>) -> Result<String, String> {
+        let pause = self
+            .browser
+            .pause()
+            .ok_or("Safari's network process was not found, so the profile stays closed.")?;
+        self.next_id += 1;
+        let id = self.next_id;
+        let line = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"create_tab\",\"arguments\":{{}}}}}}\n"
+        );
+        self.exchange(line.as_bytes(), None, START_TIMEOUT)?;
+        let folder = self.helpers.ask(&Work::Seed { from, known });
+        drop(pause);
+        let reply = self.exchange(b"", Some(id), self.config.call_timeout)?;
+        let folder = folder?;
+        self.live.folders.extend(folder.as_str().map(String::from));
+        self.note_folders();
+        self.tab_of(&reply.ok_or(UNANSWERED)?)
+    }
+
+    /// Saves and closes the open profile.
+    pub fn close_profile(&mut self) -> Result<String, String> {
+        let Some(name) = self.profile().map(String::from) else {
+            return Err("No profile is open.".into());
+        };
+        self.stop();
+        match self
+            .ended
+            .iter()
+            .any(|it| it.profile.as_ref() == Some(&name))
+        {
+            true => Err(format!(
+                "The profile `{name}` is closed but not saved yet. {NO_HELPER}"
+            )),
+            false => Ok(name),
+        }
+    }
+
+    /// Deletes a profile, including a save that still waits.
+    pub fn discard(&mut self, name: &str) -> Result<(), String> {
+        self.profiles.delete(name)?;
+        for session in &mut self.ended {
+            session.profile.take_if(|profile| profile == name);
+        }
+        self.record();
+        Ok(())
+    }
+
+    /// Whether the session is no longer needed.
+    fn unused(&mut self) -> Result<bool, String> {
+        let idle = self.used.elapsed();
+        if self.live.profile.is_some() {
+            self.members.retain(|member| member.strong_count() > 0);
+            return Ok(self.members.is_empty() || idle >= self.config.profile_end);
+        }
+        Ok(idle >= self.config.forgotten_end
+            || (idle >= self.config.idle_end && self.handles()?.is_empty()))
     }
 
     fn send(&mut self, line: &[u8]) -> Result<(), String> {
@@ -447,6 +677,9 @@ impl Driver {
             self.stop();
             return Err(LOST.into());
         }
+        if name == "create_tab" && self.live.folders.is_empty() {
+            self.note_folders();
+        }
         Ok(reply)
     }
 
@@ -504,7 +737,7 @@ impl Driver {
         self.tabs.retain(|tab| tab.handle != handle);
     }
 
-    /// Closes tabs whose clients all left long ago. One tab always stays, because closing the last ends the session.
+    /// Closes tabs whose clients all left long ago, and ends a session that nobody uses.
     pub fn sweep(&mut self) -> Result<(), String> {
         let limit = self.config.stale_tab;
         let mut stale = Vec::new();
@@ -516,21 +749,20 @@ impl Driver {
                 stale.push(tab.handle.clone());
             }
         }
-        if stale.is_empty() || !self.ready || !self.alive() || self.stuck.is_some() {
+        if !self.ready || !self.alive() || self.stuck.is_some() {
             return Ok(());
         }
-        let mut open = self.handles()?;
-        for handle in stale {
-            if open.contains(&handle) {
-                if open.len() == 1 {
-                    break;
-                }
-                if self.tab_tool("close_tab", &handle)?.failed {
+        if !stale.is_empty() {
+            let open = self.handles()?;
+            for handle in stale {
+                if open.contains(&handle) && self.tab_tool("close_tab", &handle)?.failed {
                     continue;
                 }
-                open.retain(|other| *other != handle);
+                self.forget(&handle);
             }
-            self.forget(&handle);
+        }
+        if self.unused()? {
+            self.stop();
         }
         Ok(())
     }

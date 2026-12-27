@@ -41,14 +41,32 @@ Remove any direct `safaridriver --mcp` registration and add this stdio server to
 
 1. The first client starts a per-user service through launchd. Clients communicate over a private Unix socket. The service runs Apple's built-in Safari MCP driver.
 2. The first page action opens a tab for that client. The service selects the right tab before each page action. To resume a specific tab, use `list_tabs` and `switch_tab`.
-3. Close the tabs you open. The service checks for abandoned tabs every five minutes and retires them after an hour without a client. It leaves the last tab open to preserve the session.
+3. Close the tabs you open. The service closes a tab an hour after its last client leaves.
+4. After 30 minutes without calls and without open tabs, the session ends. With tabs open, it ends after six hours without calls. The service then deletes the cookies, sign-ins and site data that Safari stored for the session. Safari itself keeps them on disk.
+
+## Keep a sign-in for another day
+
+Most work needs no profile. A task that needs the same sign-in on a later day, such as a daily check, can keep it in a named profile. The server adds these tools to Safari's own.
+
+| Tool | Arguments | Effect |
+| --- | --- | --- |
+| `create_profile` | `name`, `reason` | Create an empty profile and open it in a new session. |
+| `open_profile` | `name` | Open it again with its saved sign-ins. |
+| `close_profile` | | Save it and end its session. |
+| `list_profiles` | | Show each name, reason, size, creation day and last use. |
+| `delete_profile` | `name` | Delete it with its sign-ins. |
+
+- Opening a profile ends the current session. It fails while other clients have tabs open. While a profile is open, other clients cannot use Safari. It closes after ten minutes without calls.
+- Safari does not store session cookies on disk, so a site that uses only those asks for the sign-in again.
+- Profiles are in `~/Library/Application Support/safari-shared/profiles`, readable only by you. They hold live sign-ins, and backups include them.
+- macOS keeps background services out of Safari's data. The stdio clients therefore do this file work with the access of the app that runs them. Allow that app under **Full Disk Access** in System Settings. Without it, `status` counts the sessions that wait for cleanup, and profiles stay closed.
 
 ## Manage the service
 
 | Command | Effect |
 | --- | --- |
 | `safari-shared-mcp status` | Check the service without starting it or printing page details. |
-| `safari-shared-mcp status --tabs` | Include handles and any titles and URLs Safari supplies. Keep this output private. |
+| `safari-shared-mcp status --tabs` | List the tabs with any titles and URLs Safari supplies. Keep this output private. |
 | `safari-shared-mcp install --replace` | Restart with the current binary after an upgrade or migration. |
 | `safari-shared-mcp uninstall` | Stop the service and remove its LaunchAgent. |
 
