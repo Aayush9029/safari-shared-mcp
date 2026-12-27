@@ -44,13 +44,14 @@ const TESTS: &[(&str, fn())] = tests![
     a_crashed_service_saves_the_profile_and_cleans_up_later,
     a_profile_keeps_other_clients_out,
     data_waits_for_a_client_with_file_access,
+    data_goes_after_the_last_client_has_left,
 ];
 
 /// Runs the tests whose names contain any given word, or acts as a synthetic process.
 fn main() {
     let words: Vec<_> = std::env::args().skip(1).collect();
     let role = words.first().map(String::as_str);
-    if let Some("driver" | "serve" | "bridge" | "--automation" | "--network") = role {
+    if let Some("driver" | "serve" | "bridge" | "assist" | "--automation" | "--network") = role {
         return synthetic::main();
     }
     let filters: Vec<_> = words.iter().filter(|word| !word.starts_with('-')).collect();
@@ -793,6 +794,33 @@ impl Room {
         }
     }
 
+    fn assistants(&self) -> Vec<i32> {
+        let output = Command::new("/bin/ps")
+            .args(["-xww", "-o", "pid=,command="])
+            .output();
+        let role = format!(" assist {} ", self.service.folder.display());
+        String::from_utf8_lossy(&output.unwrap().stdout)
+            .lines()
+            .filter(|line| line.contains(&role))
+            .map(|line| {
+                line.trim_start()
+                    .split(' ')
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    fn stop_assistant(&self) {
+        wait_for("the assistant must start", || !self.assistants().is_empty());
+        for pid in self.assistants() {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        wait_for("the assistant must stop", || self.assistants().is_empty());
+    }
+
     fn restart(&mut self, signal: i32) {
         self.service.signal(signal);
         self.drop_helper();
@@ -978,6 +1006,7 @@ fn data_waits_for_a_client_with_file_access() {
     let mut client = room.service.client();
     let tab = client.evaluate("tab").unwrap();
     room.drop_helper();
+    room.stop_assistant();
     client.call("close_tab", json!({"handle": tab})).unwrap();
     wait_for("the session must end", || room.browser.running() == 0);
     thread::sleep(Duration::from_millis(200));
@@ -991,4 +1020,19 @@ fn data_waits_for_a_client_with_file_access() {
     );
     room.connect_helper();
     room.assert_clean();
+}
+
+fn data_goes_after_the_last_client_has_left() {
+    let mut room = Room::open(
+        "left",
+        &["--stale-ms", "100", "--idle-ms", "400", "--sweep-ms", "50"],
+    );
+    let mut client = room.service.client();
+    client.evaluate("jar:secret").unwrap();
+    wait_for("the assistant must start", || room.assistants().len() == 1);
+    drop(client);
+    room.drop_helper();
+    room.assert_clean();
+    assert_eq!(room.browser.running(), 0);
+    wait_for("the assistant must exit", || room.assistants().is_empty());
 }

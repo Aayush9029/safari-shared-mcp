@@ -35,6 +35,10 @@ fn main() -> ExitCode {
         ["status"] | ["status", "--tabs"] => Config::system()
             .and_then(|config| bridge::status(&config, arguments.len() == 2))
             .map(Some),
+        // Started by the stdio client, not by users.
+        ["assist"] => Config::system()
+            .and_then(|config| bridge::help(&config, true).map_err(|error| error.to_string()))
+            .map(|()| None),
         ["install"] => launchd::install(false).map(Some),
         ["install", "--replace"] => launchd::install(true).map(Some),
         ["uninstall"] => launchd::uninstall().map(Some),

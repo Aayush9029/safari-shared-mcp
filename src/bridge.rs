@@ -1,6 +1,9 @@
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
-    os::{fd::AsFd, unix::net::UnixStream},
+    os::{
+        fd::AsFd,
+        unix::{net::UnixStream, process::CommandExt},
+    },
     process::{self, Command, Stdio},
     sync::{
         Arc,
@@ -11,7 +14,8 @@ use std::{
 };
 
 use crate::{
-    Config, files,
+    Config,
+    files::{self, Work},
     service::{HELP, STATUS},
     wire,
 };
@@ -76,17 +80,38 @@ fn copy(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
 }
 
 /// Does file work for the service, with the access of the app that started this client.
-fn help(config: &Config) -> io::Result<()> {
+pub fn help(config: &Config, stay: bool) -> io::Result<()> {
     let stream = UnixStream::connect(config.socket())?;
-    (&stream).write_all(format!("{{\"id\":1,\"method\":\"{HELP}\"}}\n").as_bytes())?;
+    (&stream).write_all(
+        format!("{{\"id\":1,\"method\":\"{HELP}\",\"params\":{{\"stay\":{stay}}}}}\n").as_bytes(),
+    )?;
     for line in BufReader::new(&stream).lines() {
         let Ok(work) = serde_json::from_str(&line?) else {
             // An older service does not know the request.
             break;
         };
+        if matches!(work, Work::Stay) {
+            assist(config)?;
+        }
         let answer = files::perform(&config.container, work);
         (&stream).write_all(format!("{answer}\n").as_bytes())?;
     }
+    Ok(())
+}
+
+/// The client's app stops its children when it is done, so the assistant leaves their process group.
+fn assist(config: &Config) -> io::Result<()> {
+    let Some((program, arguments)) = config.assistant.split_first() else {
+        return Ok(());
+    };
+    let mut child = Command::new(program)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    thread::spawn(move || child.wait());
     Ok(())
 }
 
@@ -102,7 +127,7 @@ pub fn run(config: &Config) -> Result<(), String> {
         return Err("Standard input or output is closed.".into());
     };
     let helper = config.clone();
-    thread::spawn(move || help(&helper));
+    thread::spawn(move || help(&helper, false));
     let requests = stream.try_clone().map_err(|error| error.to_string())?;
     let finished = Arc::new(AtomicBool::new(false));
     let input_finished = Arc::clone(&finished);

@@ -278,6 +278,7 @@ impl Driver {
             }
         }
         if self.live.folders.len() != before {
+            self.helpers.keep();
             self.record();
         }
     }
@@ -317,6 +318,9 @@ impl Driver {
         }
         self.ended.retain(|session| !session.folders.is_empty());
         self.record();
+        if self.ended.is_empty() && self.process.is_none() {
+            self.helpers.dismiss();
+        }
     }
 
     pub fn leftovers(&self) -> usize {
@@ -763,6 +767,8 @@ impl Driver {
         }
         if self.unused()? {
             self.stop();
+        } else {
+            self.helpers.keep();
         }
         Ok(())
     }

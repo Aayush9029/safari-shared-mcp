@@ -5,7 +5,9 @@
 
 use std::{
     collections::HashMap,
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     io::{self, BufRead, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
@@ -51,6 +53,12 @@ pub fn main() {
         // The real Safari with a private service folder, for checks beside an installed service.
         ["live-serve", folder] => live(folder).and_then(service::serve),
         ["live-bridge", folder] => live(folder).and_then(|config| bridge::run(&config)),
+        ["assist", folder, options @ ..] => {
+            unsafe { libc::alarm(120) };
+            bridge::help(&config(folder, options), true).map_err(|error| error.to_string())
+        }
+        ["live-assist", folder] => live(folder)
+            .and_then(|config| bridge::help(&config, true).map_err(|error| error.to_string())),
         ["bench", options @ ..] => {
             bench(options);
             Ok(())
@@ -136,6 +144,11 @@ fn live(folder: &str) -> Result<Config, String> {
     Ok(Config {
         folder: folder.into(),
         starter: None,
+        assistant: vec![
+            env::current_exe().unwrap().into(),
+            "live-assist".into(),
+            folder.into(),
+        ],
         idle_end: idle,
         sweep_every: Duration::from_secs(1),
         ..Config::system()?
@@ -153,6 +166,11 @@ fn number(options: &[&str], name: &str, default: u64) -> u64 {
 
 fn config(folder: &str, options: &[&str]) -> Config {
     let program = env::current_exe().unwrap().to_string_lossy().into_owned();
+    let assistant = [&program, "assist", folder].map(OsString::from);
+    let assistant = assistant
+        .into_iter()
+        .chain(options.iter().map(OsString::from));
+    let assistant = assistant.collect();
     let mut driver = vec![program, "driver".into()];
     driver.extend(options.iter().map(|word| word.to_string()));
     let suffix = option(options, "--browser")
@@ -165,6 +183,7 @@ fn config(folder: &str, options: &[&str]) -> Config {
         network: format!("{suffix}-net"),
         browser: suffix,
         owner: parent,
+        assistant,
         container: option(options, "--container").map_or_else(
             || PathBuf::from(folder).join("SafariAutomation"),
             PathBuf::from,

@@ -42,7 +42,7 @@ Remove any direct `safaridriver --mcp` registration and add this stdio server to
 1. The first client starts a per-user service through launchd. Clients communicate over a private Unix socket. The service runs Apple's built-in Safari MCP driver.
 2. The first page action opens a tab for that client. The service selects the right tab before each page action. To resume a specific tab, use `list_tabs` and `switch_tab`.
 3. Close the tabs you open. The service closes a tab an hour after its last client leaves.
-4. After 30 minutes without calls and without open tabs, the session ends. With tabs open, it ends after six hours without calls. The service then deletes the cookies, sign-ins and site data that Safari stored for the session. Safari itself keeps them on disk.
+4. After 30 minutes without calls and without open tabs, the session ends. With tabs open, it ends after six hours without calls. The service then deletes the cookies, sign-ins and site data that Safari stored for the session. Safari itself keeps them on disk. If all clients leave earlier, a small helper process stays until this is done.
 
 ## Keep a sign-in for another day
 

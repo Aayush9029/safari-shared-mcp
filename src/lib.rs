@@ -9,7 +9,7 @@ mod safari;
 pub mod service;
 mod wire;
 
-use std::{path::PathBuf, time::Duration};
+use std::{ffi::OsString, path::PathBuf, time::Duration};
 
 pub const LABEL: &str = "com.aayush.safari-shared";
 
@@ -29,6 +29,8 @@ pub struct Config {
     pub container: PathBuf,
     /// Command that starts the service when the socket does not answer.
     pub starter: Option<Vec<String>>,
+    /// Command that does file work until the session is cleaned up.
+    pub assistant: Vec<OsString>,
     pub call_timeout: Duration,
     /// How long a call may stay unanswered after its timeout before the session is replaced.
     pub stuck_limit: Duration,
@@ -57,6 +59,9 @@ impl Config {
                 "kickstart".into(),
                 format!("gui/{}/{LABEL}", unsafe { libc::getuid() }),
             ]),
+            assistant: std::env::current_exe()
+                .map(|program| vec![program.into(), "assist".into()])
+                .unwrap_or_default(),
             call_timeout: Duration::from_secs(150),
             stuck_limit: Duration::from_secs(600),
             stale_tab: Duration::from_secs(3600),

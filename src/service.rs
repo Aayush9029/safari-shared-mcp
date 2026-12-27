@@ -298,7 +298,10 @@ impl<'a> Client<'a> {
             return self.send("null", &answer);
         }
         if method == HELP {
-            self.help();
+            let stays = request
+                .params
+                .is_some_and(|params| params.get().contains("\"stay\":true"));
+            self.help(stays);
             // The service writes to this connection from now on, and nobody reads it here.
             return Err(io::ErrorKind::BrokenPipe.into());
         }
@@ -409,11 +412,11 @@ impl<'a> Client<'a> {
     }
 
     /// Turns this connection into one that does file work for the service.
-    fn help(&self) {
+    fn help(&self, stays: bool) {
         let Ok(stream) = self.stream.try_clone() else {
             return;
         };
-        self.service.helpers.add(stream);
+        self.service.helpers.add(stream, stays);
         // An earlier session can still wait for a client with file access.
         self.service.lock().clean();
     }
@@ -643,15 +646,15 @@ fn with_profile_tools(list: &str) -> String {
     let create = json!({"type": "object", "properties": {"name": name, "reason": reason}, "required": ["name", "reason"]});
     let tools = [
         (
-            "Create a named profile that keeps its sign-ins between sessions, and open it in a new session. Almost never needed: use it only when a task must use the same sign-in again on a later day. Call list_profiles first. The current session ends.",
+            "Create a named profile that keeps its sign-ins between sessions, and open it in a new session, in a new tab of yours. Almost never needed: use it only when a task must use the same sign-in again on a later day. Call list_profiles first. Fails while other agents have tabs open. The current normal session ends, and its sign-ins are deleted.",
             create,
         ),
         (
-            "Open a named profile with its saved sign-ins in a new session, in a new tab of yours. Fails while other agents have tabs open. The current session ends.",
+            "Open a named profile with its saved sign-ins in a new session, in a new tab of yours. Fails while other agents have tabs open. The current normal session ends, and its sign-ins are deleted.",
             named.clone(),
         ),
         (
-            "Save the open profile and end its session, so that other agents can use Safari again. Call it as soon as you finish.",
+            "Save the open profile, close its tabs and end its session, so that other agents can use Safari again. Call it as soon as you finish. Your next page call starts a normal session without the sign-ins.",
             empty.clone(),
         ),
         (

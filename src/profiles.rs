@@ -8,7 +8,7 @@ use std::{
         unix::{fs::OpenOptionsExt, net::UnixStream},
     },
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    sync::{Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -23,7 +23,11 @@ pub const NO_HELPER: &str = "No connected client can reach Safari's data folder.
 
 /// Clients that offered to do file work for the service.
 #[derive(Default)]
-pub struct Helpers(Mutex<Vec<UnixStream>>);
+pub struct Helpers {
+    clients: Mutex<Vec<UnixStream>>,
+    /// Stays when the last client leaves.
+    assistant: Mutex<Option<UnixStream>>,
+}
 
 pub enum Failure {
     Missing,
@@ -40,22 +44,36 @@ impl From<Failure> for String {
 }
 
 impl Helpers {
-    pub fn add(&self, stream: UnixStream) {
+    pub fn add(&self, stream: UnixStream, stays: bool) {
         let _ = stream.set_read_timeout(Some(HELPER_LIMIT));
-        let mut helpers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if stays {
+            *lock(&self.assistant) = Some(stream);
+            return;
+        }
+        let mut helpers = lock(&self.clients);
         helpers.retain(|helper| !wire::hung_up(helper.as_fd()));
         helpers.push(stream);
+    }
+
+    /// Makes sure that file work stays possible without clients.
+    pub fn keep(&self) {
+        let present = lock(&self.assistant)
+            .as_ref()
+            .is_some_and(|stream| !wire::hung_up(stream.as_fd()));
+        if !present {
+            let _ = self.ask(&Work::Stay);
+        }
+    }
+
+    /// Lets the assistant exit.
+    pub fn dismiss(&self) {
+        lock(&self.assistant).take();
     }
 
     /// Gives a client that has just connected the time to offer its help.
     pub fn wait(&self) {
         for _ in 0..100 {
-            if !self
-                .0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_empty()
-            {
+            if !lock(&self.clients).is_empty() {
                 return;
             }
             thread::sleep(Duration::from_millis(50));
@@ -64,24 +82,41 @@ impl Helpers {
 
     /// Asks helpers in turn until one can do the work. The work is safe to repeat.
     pub fn ask(&self, work: &Work) -> Result<Value, Failure> {
-        let mut helpers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut helpers = lock(&self.clients);
         while let Some(helper) = helpers.pop() {
-            let Ok(mut reply) = exchange(&helper, work) else {
+            let Ok(reply) = exchange(&helper, work) else {
                 continue;
             };
             if reply["denied"] == true {
                 continue;
             }
             helpers.push(helper);
-            return match reply["error"].as_str() {
-                None => Ok(reply["ok"].take()),
-                Some(_) if reply["missing"] == true => Err(Failure::Missing),
-                Some(error) => Err(Failure::Other(format!(
-                    "Could not prepare Safari's data folder: {error}."
-                ))),
-            };
+            return outcome(reply);
         }
+        drop(helpers);
+        let mut assistant = lock(&self.assistant);
+        if let Some(stream) = assistant.as_ref()
+            && let Ok(reply) = exchange(stream, work)
+        {
+            return outcome(reply);
+        }
+        assistant.take();
         Err(Failure::Other(NO_HELPER.into()))
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn outcome(mut reply: Value) -> Result<Value, Failure> {
+    match reply["error"].as_str() {
+        None => Ok(reply["ok"].take()),
+        Some(_) if reply["missing"] == true => Err(Failure::Missing),
+        Some(_) if reply["denied"] == true => Err(Failure::Other(NO_HELPER.into())),
+        Some(error) => Err(Failure::Other(format!(
+            "Could not prepare Safari's data folder: {error}."
+        ))),
     }
 }
 

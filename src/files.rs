@@ -24,6 +24,8 @@ const FOLDER_LIMIT: Duration = Duration::from_secs(10);
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum Work {
+    /// Starts a separate process that keeps this offer after the client has left.
+    Stay,
     /// Lists the session folders.
     Folders,
     Remove {
@@ -52,6 +54,7 @@ pub fn is_folder_id(name: &str) -> bool {
 /// Does the work and describes the result without any path.
 pub fn perform(container: &Path, work: Work) -> Value {
     let result = match work {
+        Work::Stay => Ok(Value::Null),
         Work::Folders => folders(container).map(|folders| json!(folders)),
         Work::Remove { folder } => {
             session(container, &folder).and_then(|path| match fs::remove_dir_all(path) {
